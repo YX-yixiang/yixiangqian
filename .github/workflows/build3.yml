@@ -1,0 +1,38 @@
+name: Build IPA Err Detail
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Decode sources
+        run: |
+          base64 -D -i src.b64 -o source.zip
+          rm -rf src && mkdir -p src
+          ditto -x -k source.zip src
+
+      - name: Build unsigned IPA
+        run: |
+          set -o pipefail
+          PROJ=$(find src -maxdepth 4 -name "*.xcodeproj" | head -n 1)
+          SCHEME=$(xcodebuild -list -project "$PROJ" | awk '/Schemes:/{f=1;next} f && NF {sub(/^[ \t]+/,""); print; exit}')
+          xcodebuild -project "$PROJ" -scheme "$SCHEME" -configuration Release -destination "generic/platform=iOS" -archivePath build/App.xcarchive archive CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" EXPANDED_CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" > build.log 2>&1 || { echo "=== ERRORS ===" >> "$GITHUB_STEP_SUMMARY"; grep -n -E "error:|fatal error|BUILD FAILED|Command " build.log | head -80 >> "$GITHUB_STEP_SUMMARY"; echo "=== TAIL ===" >> "$GITHUB_STEP_SUMMARY"; tail -c 2500 build.log >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+          APP=$(find build/App.xcarchive/Products/Applications -maxdepth 1 -name "*.app" | head -n 1)
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          cd build
+          zip -qry yixiangqian-unsigned.ipa Payload
+          ls -lh yixiangqian-unsigned.ipa >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: yixiangqian-ipa
+          path: build/yixiangqian-unsigned.ipa
+          if-no-files-found: error
