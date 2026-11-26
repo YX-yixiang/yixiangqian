@@ -1,0 +1,46 @@
+name: Build Unsigned IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Fetch sources
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 -o source.zip "https://aka.doubaocdn.com/s/7WRuS1Fqix"
+          unzip -q source.zip -d src
+          find src -maxdepth 4 -name "*.xcodeproj"
+
+      - name: Show toolchain
+        run: xcodebuild -version
+
+      - name: Build unsigned IPA
+        run: |
+          set -euo pipefail
+          PROJ=$(find src -maxdepth 4 -name "*.xcodeproj" | head -n 1)
+          echo "project: $PROJ"
+          xcodebuild -list -project "$PROJ"
+          SCHEME=$(xcodebuild -list -project "$PROJ" | awk '/Schemes:/{f=1;next} f && NF {sub(/^[ \t]+/,""); print; exit}')
+          echo "scheme: $SCHEME"
+          xcodebuild -project "$PROJ" -scheme "$SCHEME" -configuration Release -sdk iphoneos -archivePath build/App.xcarchive archive CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" EXPANDED_CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM=""
+          APP=$(find build/App.xcarchive/Products/Applications -maxdepth 1 -name "*.app" | head -n 1)
+          echo "app: $APP"
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          cd build
+          zip -qry yixiangqian-unsigned.ipa Payload
+          ls -lh yixiangqian-unsigned.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: yixiangqian-ipa
+          path: build/yixiangqian-unsigned.ipa
+          if-no-files-found: error
