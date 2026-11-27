@@ -76,6 +76,7 @@ jobs:
           SCHEME=$(xcodebuild -list -project "$PROJ" | awk '/Schemes:/{f=1;next} f && NF {sub(/^[ \t]+/,""); print; exit}')
           echo "scheme=$SCHEME"
           ZL="$PWD/src/艺祥签/zsignlib"
+          (xcodebuild -project "$PROJ" -scheme "$SCHEME" -configuration Release -showBuildSettings 2>/dev/null | grep "SWIFT_ACTIVE_COMPILATION_CONDITIONS" || true) >> "$GITHUB_STEP_SUMMARY"
           xcodebuild -project "$PROJ" -scheme "$SCHEME" -configuration Release -destination "generic/platform=iOS" -archivePath build/App.xcarchive archive \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" EXPANDED_CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" \
             SWIFT_ACTIVE_COMPILATION_CONDITIONS="YXQ_LOCAL_SIGN" \
