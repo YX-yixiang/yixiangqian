@@ -33,7 +33,7 @@ jobs:
           curl -L -sS -o openssl.tar.gz https://github.com/openssl/openssl/releases/download/openssl-3.0.15/openssl-3.0.15.tar.gz
           tar xzf openssl.tar.gz
           cd openssl-3.0.15
-          ./Configure ios64-cross no-shared no-tests --prefix="$RUNNER_TEMP/ossl"
+          ./Configure ios64-xcrun no-shared no-tests --prefix="$RUNNER_TEMP/ossl"
           make -j$(sysctl -n hw.ncpu) build_libs
           make install_dev
           ls -l "$RUNNER_TEMP/ossl/lib"
