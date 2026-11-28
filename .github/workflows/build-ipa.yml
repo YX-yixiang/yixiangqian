@@ -6,7 +6,7 @@ on:
       src_url:
         description: source zip url
         required: false
-        default: https://aka.doubaocdn.com/s/7WRuS1Fqix
+        default: local
 
 jobs:
   build:
@@ -20,11 +20,15 @@ jobs:
         env:
           SRC_URL: ${{ inputs.src_url }}
         run: |
-          curl --http1.1 -sSL -o source.zip "$SRC_URL"
-          ls -l source.zip | tee -a "$GITHUB_STEP_SUMMARY"
-          file source.zip | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$SRC_URL" = "local" ]; then
+            cp source.zip downloaded.zip
+          else
+            curl --http1.1 -sSL -o downloaded.zip "$SRC_URL"
+          fi
+          ls -l downloaded.zip | tee -a "$GITHUB_STEP_SUMMARY"
+          file downloaded.zip | tee -a "$GITHUB_STEP_SUMMARY"
           rm -rf src && mkdir -p src
-          ditto -x -k source.zip src 2>&1 | tail -5 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          ditto -x -k downloaded.zip src 2>&1 | tail -5 | tee -a "$GITHUB_STEP_SUMMARY" || true
           find src -maxdepth 3 -type d | head -40 | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Show toolchain
