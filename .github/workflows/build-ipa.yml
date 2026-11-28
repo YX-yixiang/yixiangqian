@@ -20,7 +20,7 @@ jobs:
         env:
           SRC_URL: ${{ inputs.src_url }}
         run: |
-          curl -sSL -o source.zip "$SRC_URL"
+          curl --http1.1 -sSL -o source.zip "$SRC_URL"
           ls -l source.zip | tee -a "$GITHUB_STEP_SUMMARY"
           file source.zip | tee -a "$GITHUB_STEP_SUMMARY"
           rm -rf src && mkdir -p src
