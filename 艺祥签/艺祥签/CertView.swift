@@ -1,0 +1,158 @@
+//
+//  CertView.swift
+//  艺祥签
+//
+//  本地证书：p12 + mobileprovision 都存在本机沙盒，签名在设备内完成
+//
+
+import SwiftUI
+
+struct CertView: View {
+    @EnvironmentObject private var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var certs = LocalCertStore.shared
+
+    @State private var showImport = false
+    @State private var deleting: LocalCert?
+
+    var body: some View {
+        AppNavigation {
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 16) {
+                    explainCard
+
+                    HStack {
+                        Text("本机证书 \(certs.items.count) 张")
+                            .font(.system(size: 12.5)).foregroundColor(Brand.textMuted)
+                        Spacer()
+                        Button { showImport = true } label: {
+                            Text("导入证书")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundColor(Brand.textPrimary)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(Capsule().fill(Brand.cardLight).overlay(Capsule().stroke(Brand.stroke, lineWidth: 1)))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if certs.items.isEmpty {
+                        EmptyStateView(icon: "checkmark.seal",
+                                       title: "还没有本地证书",
+                                       subtitle: "点右上「导入证书」，选 .p12 + .mobileprovision 即可")
+                    } else {
+                        ForEach(certs.items) { c in
+                            certCard(c)
+                        }
+                    }
+
+                    footer
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 10)
+                .padding(.bottom, 30)
+            }
+            .background(Brand.bgGradient.ignoresSafeArea())
+            .navigationTitle("证书")
+            .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { dismiss() }.foregroundColor(Brand.cyan)
+                }
+            }
+            .sheet(isPresented: $showImport) {
+                ImportCertSheet().environmentObject(state)
+            }
+        }
+    }
+
+    private var explainCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "lock.shield.fill").foregroundColor(Brand.gold)
+                Text("证书只存在这台设备里")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(Brand.textPrimary)
+            }
+            Text("签名由编进 App 的 zsign 在本机完成，p12 私钥与描述文件不上传任何服务器。企业证书可分发到多台设备；个人/免费证书需要把本机 UDID 加进描述文件。")
+                .font(.system(size: 12))
+                .foregroundColor(Brand.textMuted)
+                .lineSpacing(3)
+        }
+        .brandCard()
+    }
+
+    private func certCard(_ c: LocalCert) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .fill(Brand.blue.opacity(0.18))
+                    Image(systemName: "checkmark.seal.fill")
+                        .font(.system(size: 19))
+                        .foregroundColor(Brand.cyan)
+                }
+                .frame(width: 46, height: 46)
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(c.name)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(Brand.textPrimary)
+                        .lineLimit(2)
+                    HStack(spacing: 6) {
+                        TagView(text: c.hasProfile ? "可签名" : "缺描述文件",
+                                color: c.hasProfile ? Brand.green : Brand.orange)
+                        TagView(text: c.teamId.isEmpty ? "无 TeamID" : c.teamId, color: Brand.cyan)
+                    }
+                }
+                Spacer(minLength: 0)
+                Button {
+                    deleting = c
+                } label: {
+                    Image(systemName: "trash").foregroundColor(Brand.red).frame(width: 34, height: 34)
+                }
+                .buttonStyle(.plain)
+            }
+
+            VStack(spacing: 9) {
+                InfoRow(label: "描述文件 Bundle ID", value: c.bundleId.isEmpty ? "—" : c.bundleId, mono: true)
+                InfoRow(label: "到期时间", value: c.expireAt.isEmpty ? "—" : c.expireAt)
+                InfoRow(label: "设备白名单", value: c.deviceCount == 0 ? "不限设备（企业证书）" : "\(c.deviceCount) 台")
+            }
+
+            if c.deviceCount > 0 {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "info.circle").foregroundColor(Brand.orange)
+                    Text("这是个人/免费证书：安装前确认本机 UDID 已加进该描述文件，否则会安装失败。")
+                        .font(.system(size: 11))
+                        .foregroundColor(Brand.textMuted)
+                        .lineSpacing(2)
+                }
+            }
+        }
+        .brandCard()
+        .alert("删除这张证书？", isPresented: .constant(deleting?.id == c.id)) {
+            Button("删除", role: .destructive) {
+                LocalCertStore.shared.remove(c)
+                deleting = nil
+            }
+            Button("取消", role: .cancel) { deleting = nil }
+        } message: {
+            Text("p12 与描述文件会一起从本机删掉。")
+        }
+    }
+
+    private var footer: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("签名失败常见原因")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(Brand.textSecond)
+            Text("1. p12 密码填错或证书已过期；2. 描述文件里没有本机 UDID（个人证书）；3. 描述文件的 Bundle ID 与要签的应用不一致——在签名页填一个新的 Bundle ID 可以绕开；4. 应用自带不兼容的扩展或插件。")
+                .font(.system(size: 11))
+                .foregroundColor(Brand.textMuted)
+                .lineSpacing(3)
+        }
+        .padding(.top, 6)
+    }
+}
+

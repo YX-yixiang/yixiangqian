@@ -1,0 +1,1134 @@
+//
+//  MeView.swift
+//  艺祥签
+//
+
+import SwiftUI
+import UIKit
+
+struct MeView: View {
+    @ObservedObject private var palette = Palette.shared
+    @EnvironmentObject private var state: AppState
+
+    @AppStorage("yxq.appearance") private var appearance = "system"
+    @AppStorage("yxq.accent") private var accentKey = "default"
+
+    @ObservedObject private var udidFetcher = UdidFetcher.shared
+    @ObservedObject private var certs = LocalCertStore.shared
+    @State private var showUdidHelp = false
+    @State private var showManualUdid = false
+    @State private var showCert = false
+    @State private var manualUdid = ""
+
+    @State private var showRedeem = false
+    @State private var showAbout = false
+    @State private var showAppearance = false
+    @State private var showTheme = false
+    @State private var showLaunch = false
+    @State private var checking = false
+    @State private var cacheText = "—"
+    @State private var clearing = false
+
+    var body: some View {
+        ZStack {
+            Brand.bgGradient.ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                header
+
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 22) {
+                        section("账号") { accountCard }
+                        section("设备") { udidCard }
+                        section("证书") {
+                            row(icon: "checkmark.seal.fill", color: Brand.green,
+                                title: "本地证书", value: certs.items.isEmpty ? "未导入" : "\(certs.items.count) 张") {
+                                showCert = true
+                            }
+                        }
+                        section("外观设置") { appearanceCard }
+                        section("社区") { communityCard }
+                        section("关于") { aboutCard }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    .padding(.bottom, 40)
+                }
+                .refreshable {
+                    await state.refreshMe()
+                    await state.loadConfig()
+                }
+            }
+        }
+        .sheet(isPresented: $showRedeem) { redeemSheet }
+        .sheet(isPresented: $showAbout) { aboutSheet }
+        .sheet(isPresented: $showAppearance) { appearanceSheet }
+        .sheet(isPresented: $showTheme) { themeSheet }
+        .sheet(isPresented: $showLaunch) { launchSheet }
+        .sheet(isPresented: $showUdidHelp) { udidHelpSheet }
+        .sheet(isPresented: $showManualUdid) { manualUdidSheet }
+        .sheet(isPresented: $showCert) { CertView() }
+        .task {
+            await state.refreshMe()
+            await refreshCacheSize()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+            Task {
+                await UdidFetcher.shared.refreshRemote()
+                if !udidFetcher.udid.isEmpty { showUdidHelp = false }
+            }
+        }
+    }
+
+    // MARK: - 顶栏
+
+    private var header: some View {
+        Text("我的")
+            .font(.system(size: 19, weight: .semibold))
+            .foregroundColor(Brand.textPrimary)
+            .frame(maxWidth: .infinity)
+            .frame(height: 54)
+    }
+
+    // MARK: - 账号
+
+    private var accountCard: some View {
+        Button {
+            if !state.isRegistered {
+                state.requestAuth(reason: "注册账号后才能获取 UDID 和使用签名")
+            }
+        } label: {
+            HStack(spacing: 12) {
+                ZStack {
+                    Circle()
+                        .fill(state.isRegistered ? Brand.green.opacity(0.16) : Brand.orange.opacity(0.14))
+                    Image(systemName: state.isRegistered ? "person.crop.circle.fill" : "person.crop.circle.badge.plus")
+                        .font(.system(size: 21, weight: .semibold))
+                        .foregroundColor(state.isRegistered ? Brand.green : Brand.orange)
+                }
+                .frame(width: 44, height: 44)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(state.isRegistered ? (state.user?.username ?? "已注册") : "注册 / 登录")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(Brand.textPrimary)
+                        if state.isRegistered {
+                            Text("已注册")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(Capsule().fill(Brand.green.opacity(0.16)))
+                                .foregroundColor(Brand.green)
+                        }
+                    }
+                    Text(state.isRegistered
+                         ? (state.user?.qqEmail ?? "已绑定 QQ 邮箱")
+                         : "用账号、密码和 QQ 邮箱注册，注册后才能获取 UDID")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(Brand.textMuted)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 8)
+                if state.isRegistered {
+                    Image(systemName: "checkmark.seal.fill").foregroundColor(Brand.green)
+                } else {
+                    Text("去注册")
+                        .font(.system(size: 12, weight: .semibold))
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .background(Capsule().fill(Brand.orange.opacity(0.16)))
+                        .foregroundColor(Brand.orange)
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(minHeight: 72)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - 设备 UDID
+
+    private var effectiveUdid: String {
+        state.currentUdid.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var udidDisplay: String {
+        guard !effectiveUdid.isEmpty else { return "未获取" }
+        guard udidFetcher.udid == effectiveUdid, !udidFetcher.extras.isEmpty else { return effectiveUdid }
+        return "\(effectiveUdid) · \(udidFetcher.extras)"
+    }
+
+    private var udidCard: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Brand.cyan.opacity(0.14))
+                    Image(systemName: "iphone.gen3")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundColor(Brand.cyan)
+                }
+                .frame(width: 42, height: 42)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("本机 UDID")
+                        .font(.system(size: 14.5, weight: .medium))
+                        .foregroundColor(Brand.textPrimary)
+                    Text(udidDisplay)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(effectiveUdid.isEmpty ? Brand.textMuted : Brand.textSecond)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+
+                Button { fetchUdid() } label: {
+                    Text(effectiveUdid.isEmpty ? "获取" : "重新获取")
+                        .font(.system(size: 12, weight: .semibold))
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .background(Capsule().fill(Brand.cyan.opacity(0.16)))
+                        .foregroundColor(Brand.cyan)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 66)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                guard !effectiveUdid.isEmpty else { return }
+                copyUdid()
+            }
+
+            Rectangle().fill(Brand.stroke).frame(height: 1)
+
+            HStack(spacing: 10) {
+                Button { copyUdid() } label: { udidAction("复制 UDID", icon: "doc.on.doc") }
+                    .buttonStyle(.plain)
+                Rectangle().fill(Brand.stroke).frame(width: 1, height: 22)
+                Button {
+                    guard state.isRegistered else {
+                        state.requestAuth(reason: "手动填写 UDID 前必须先注册账号")
+                        return
+                    }
+                    manualUdid = effectiveUdid
+                    showManualUdid = true
+                } label: { udidAction("手动填写", icon: "square.and.pencil") }
+                    .buttonStyle(.plain)
+            }
+            .padding(.vertical, 11)
+        }
+    }
+
+    private func udidAction(_ title: String, icon: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon).font(.system(size: 12))
+            Text(title).font(.system(size: 12.5))
+        }
+        .foregroundColor(Brand.textSecond)
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
+    }
+
+    private func fetchUdid() {
+        guard state.isRegistered else {
+            state.requestAuth(reason: "获取本机 UDID 前必须先注册账号", action: "udid")
+            return
+        }
+        guard let url = UdidFetcher.shared.beginFetch() else {
+            state.showToast(.init(text: "服务端地址无效，请检查网络", isError: true))
+            return
+        }
+        showUdidHelp = true
+        UIApplication.shared.open(url)
+    }
+
+    private func copyUdid() {
+        guard !effectiveUdid.isEmpty else {
+            state.showToast(.init(text: "还没有 UDID，先点右侧「获取」", isError: true))
+            return
+        }
+        UIPasteboard.general.string = effectiveUdid
+        state.showToast(.init(text: "UDID 已复制", isError: false))
+    }
+
+    private var udidHelpSheet: some View {
+        AppNavigation {
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("已在 Safari 打开安装页，按下面 4 步走完就能拿到 UDID：")
+                        .font(.system(size: 13))
+                        .foregroundColor(Brand.textSecond)
+                        .lineSpacing(4)
+
+                    ForEach(Array([
+                        "在 Safari 页面点「安装描述文件」，弹「此网站正尝试下载配置描述文件」时点「允许」",
+                        "自动跳到「设置」→ 点「已下载描述文件」→「安装」→ 输入锁屏密码 →「安装」",
+                        "看到「完成」后回到 Safari 页面，点绿色「回到艺祥签」按钮",
+                        "回到 App 后这里会自动显示 UDID；一分钟内没显示，就点下面的「检查 UDID」"
+                    ].enumerated()), id: \.offset) { idx, s in
+                        HStack(alignment: .top, spacing: 10) {
+                            Text("\(idx + 1)")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(.white)
+                                .frame(width: 22, height: 22)
+                                .background(Circle().fill(Brand.cyan))
+                            Text(s)
+                                .font(.system(size: 13))
+                                .foregroundColor(Brand.textPrimary)
+                                .lineSpacing(3)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    Text("说明：这个描述文件只用来读取 UDID，安装后可随时在「设置 → 通用 → VPN与设备管理」里删掉。")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(Brand.textMuted)
+                        .lineSpacing(3)
+
+                    PrimaryButton(title: "检查 UDID", systemImage: "checkmark.circle") {
+                        Task {
+                            await UdidFetcher.shared.refreshRemote()
+                            if udidFetcher.udid.isEmpty {
+                                state.showToast(.init(text: "还没收到 UDID，确认描述文件已装完，或手动填写", isError: true))
+                            } else {
+                                state.showToast(.init(text: "已获取：\(udidFetcher.udid)", isError: false))
+                                showUdidHelp = false
+                            }
+                        }
+                    }
+                }
+                .padding(18)
+            }
+            .background(Brand.bgGradient.ignoresSafeArea())
+            .navigationTitle("获取 UDID")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { showUdidHelp = false }.foregroundColor(Brand.cyan)
+                }
+            }
+        }
+        .yxqDetents(medium: true, large: true)
+    }
+
+    private var manualUdidSheet: some View {
+        AppNavigation {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("从电脑（iTunes / 爱思助手）或其他工具查到 UDID 后，粘贴到这里保存。")
+                    .font(.system(size: 12.5))
+                    .foregroundColor(Brand.textSecond)
+                    .lineSpacing(3)
+
+                TextField("例如 00008030-000A1B2C3D4E5F60", text: $manualUdid)
+                    .font(.system(size: 13, design: .monospaced))
+                    .foregroundColor(Brand.textPrimary)
+                    .textInputAutocapitalization(.characters)
+                    .autocorrectionDisabled()
+                    .padding(12)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Brand.cardLight)
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Brand.stroke, lineWidth: 1))
+                    )
+
+                PrimaryButton(title: "保存 UDID", systemImage: "checkmark") {
+                    guard state.isRegistered else {
+                        state.requestAuth(reason: "保存 UDID 前必须先注册账号")
+                        return
+                    }
+                    let v = manualUdid.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard v.count >= 20 else {
+                        state.showToast(.init(text: "UDID 长度不对，请检查", isError: true))
+                        return
+                    }
+                    UdidFetcher.shared.save(v)
+                    state.showToast(.init(text: "已保存 UDID", isError: false))
+                    showManualUdid = false
+                }
+
+                Spacer()
+            }
+            .padding(18)
+            .background(Brand.bgGradient.ignoresSafeArea())
+            .navigationTitle("手动填写 UDID")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { showManualUdid = false }.foregroundColor(Brand.cyan)
+                }
+            }
+        }
+        .yxqDetents(medium: true)
+    }
+
+    // MARK: - 分组容器
+
+    private func section<C: View>(_ title: String, @ViewBuilder content: () -> C) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title)
+                .font(.system(size: 13))
+                .foregroundColor(Brand.textMuted)
+                .padding(.leading, 8)
+
+            VStack(spacing: 0) {
+                content()
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .fill(Brand.card)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 22, style: .continuous)
+                            .stroke(Brand.stroke, lineWidth: 1)
+                    )
+            )
+        }
+    }
+
+    private func row(icon: String,
+                     color: Color,
+                     title: String,
+                     value: String? = nil,
+                     dot: Color? = nil,
+                     chevron: Bool = true,
+                     action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundColor(color)
+                    .frame(width: 28)
+                Text(title)
+                    .font(.system(size: 15))
+                    .foregroundColor(Brand.textPrimary)
+                Spacer(minLength: 8)
+                if let value {
+                    Text(value)
+                        .font(.system(size: 13.5))
+                        .foregroundColor(Brand.textMuted)
+                        .lineLimit(1)
+                }
+                if let dot {
+                    Circle().fill(dot).frame(width: 13, height: 13)
+                }
+                if chevron {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(Brand.textMuted)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 15)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var sep: some View {
+        Rectangle().fill(Brand.stroke).frame(height: 1).padding(.leading, 56)
+    }
+
+    // MARK: - 外观设置
+
+    private var appearanceCard: some View {
+        VStack(spacing: 0) {
+            row(icon: "circle.lefthalf.filled", color: Color(hex: 0x6C5CE7),
+                title: "外观模式", value: appearanceLabel, chevron: false) {
+                showAppearance = true
+            }
+            sep
+            row(icon: "paintpalette.fill", color: Brand.cyan,
+                title: "主题颜色", value: AccentTheme.from(accentKey).name, dot: AccentTheme.from(accentKey).color, chevron: false) {
+                showTheme = true
+            }
+            sep
+            row(icon: "photo.fill", color: Brand.orange, title: "启动图设置") {
+                showLaunch = true
+            }
+            sep
+            row(icon: "trash.fill", color: Brand.textSecond,
+                title: "清理缓存", value: clearing ? "清理中…" : cacheText, chevron: false) {
+                clearCache()
+            }
+        }
+    }
+
+    private var appearanceLabel: String { appearanceName(appearance) }
+
+    private func appearanceName(_ key: String) -> String {
+        switch key {
+        case "light": return "浅色"
+        case "dark": return "深色"
+        default: return "跟随系统"
+        }
+    }
+
+    // MARK: - 社区
+
+    private var communityCard: some View {
+        VStack(spacing: 0) {
+            row(icon: "person.2.fill", color: Color(hex: 0x2F6BFF), title: "加入 QQ 交流群") {
+                openLink(state.config?.socialQq, name: "QQ 群")
+            }
+            sep
+            row(icon: "paperplane.fill", color: Color(hex: 0x2F6BFF), title: "加入 Telegram 频道") {
+                openLink(state.config?.socialTg, name: "Telegram 频道")
+            }
+            sep
+            row(icon: "qrcode.viewfinder", color: Color(hex: 0x3D6BFF), title: "关注微信公众号") {
+                openLink(state.config?.socialWechat, name: "微信公众号")
+            }
+            sep
+            row(icon: "heart.fill", color: Brand.red, title: "友情赞助") {
+                openLink(state.config?.socialReward, name: "赞助")
+            }
+            sep
+            row(icon: "safari.fill", color: Color(hex: 0x2F6BFF), title: "艺祥签官网") {
+                openLink(state.config?.siteUrl, name: "官网")
+            }
+        }
+    }
+
+    private func openLink(_ raw: String?, name: String) {
+        guard let raw, !raw.isEmpty, let url = URL(string: raw) else {
+            state.showToast(.init(text: "后台还没填「\(name)」链接，请到服务端后台系统设置里填写", isError: true))
+            return
+        }
+        UIApplication.shared.open(url)
+    }
+
+    // MARK: - 关于
+
+    private var aboutCard: some View {
+        VStack(spacing: 0) {
+            row(icon: "info.circle.fill", color: Brand.cyan, title: "关于艺祥签") {
+                showAbout = true
+            }
+            sep
+            row(icon: "arrow.triangle.2.circlepath", color: Brand.cyan,
+                title: "版本更新", value: "v\(AppEnv.appVersion)") {
+                checkUpdate()
+            }
+        }
+    }
+
+    // MARK: - 缓存
+
+    private func refreshCacheSize() async {
+        let text = await Self.cacheSizeText()
+        cacheText = text
+    }
+
+    static func cacheSizeText() async -> String {
+        await Task.detached(priority: .utility) { () -> String in
+            func folderSize(_ url: URL) -> Int64 {
+                var total: Int64 = 0
+                let fm = FileManager.default
+                if let en = fm.enumerator(at: url, includingPropertiesForKeys: [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .isRegularFileKey], options: [], errorHandler: nil) {
+                    for case let f as URL in en {
+                        if let v = try? f.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .isRegularFileKey]),
+                           v.isRegularFile == true {
+                            total += Int64(v.totalFileAllocatedSize ?? v.fileAllocatedSize ?? 0)
+                        }
+                    }
+                }
+                return total
+            }
+
+            var total: Int64 = 0
+            if let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
+                total += folderSize(dir)
+            }
+            total += Int64(URLCache.shared.currentDiskUsage)
+            total += Int64(URLCache.shared.currentMemoryUsage)
+            if total <= 0 { return "0 KB" }
+            return ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+        }
+        .value
+    }
+
+    private func clearCache() {
+        guard !clearing else { return }
+        clearing = true
+        Task {
+            let fm = FileManager.default
+            if let dir = fm.urls(for: .cachesDirectory, in: .userDomainMask).first,
+               let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: []) {
+                for u in items { try? fm.removeItem(at: u) }
+            }
+            URLCache.shared.removeAllCachedResponses()
+            await refreshCacheSize()
+            clearing = false
+            state.showToast(.init(text: "缓存已清理", isError: false))
+        }
+    }
+
+    // MARK: - 兑换
+
+    private var redeemSheet: some View {
+        AppNavigation {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("输入后台生成的激活码，可增加签名次数或会员时长。")
+                    .font(.system(size: 12))
+                    .foregroundColor(Brand.textMuted)
+                TextField("YX-XXXX-XXXX", text: $code)
+                    .font(.system(size: 15, design: .monospaced))
+                    .textInputAutocapitalization(.characters)
+                    .autocorrectionDisabled()
+                    .padding(14)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Brand.cardLight)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(Brand.stroke, lineWidth: 1)
+                            )
+                    )
+                PrimaryButton(title: "立即激活", systemImage: "checkmark.circle.fill",
+                              enabled: code.count >= 6, loading: redeeming) {
+                    redeem()
+                }
+                Spacer()
+            }
+            .padding(20)
+            .background(Brand.bgGradient.ignoresSafeArea())
+            .navigationTitle("兑换")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { showRedeem = false }.foregroundColor(Brand.cyan)
+                }
+            }
+        }
+        .yxqDetents(height: 330)
+    }
+
+    @State private var code = ""
+    @State private var redeeming = false
+
+    private func redeem() {
+        guard code.count >= 6 else { return }
+        redeeming = true
+        Task {
+            do {
+                let res = try await state.redeem(code: code.trimmingCharacters(in: .whitespaces))
+                let text = res.days != nil && res.days! > 0
+                    ? "激活成功：\(res.quota ?? 0) 次 + \(res.days!) 天会员"
+                    : "激活成功：增加 \(res.quota ?? 0) 次"
+                state.showToast(.init(text: text, isError: false))
+                code = ""
+                showRedeem = false
+            } catch {
+                state.show(error)
+            }
+            redeeming = false
+        }
+    }
+
+    // MARK: - 各弹窗
+
+    private var aboutSheet: some View {
+        AppNavigation {
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 18) {
+                    VStack(spacing: 10) {
+                        BrandIcon(size: 76)
+                        Text(state.config?.appName ?? "艺祥签")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundColor(Brand.textPrimary)
+                        Text("版本 \(state.config?.version?.version ?? state.appUpdate?.version ?? AppEnv.appVersion)（Build \(state.config?.version?.build ?? state.appUpdate?.build ?? AppEnv.appBuild)）")
+                            .font(.system(size: 12))
+                            .foregroundColor(Brand.textMuted)
+                    }
+                    .frame(maxWidth: .infinity)
+
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("核心功能")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(Brand.textMuted)
+
+                        ForEach(Array(aboutFeatures.enumerated()), id: \.offset) { _, item in
+                            HStack(alignment: .top, spacing: 12) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .fill(item.color.opacity(0.14))
+                                    Image(systemName: item.icon)
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundColor(item.color)
+                                }
+                                .frame(width: 34, height: 34)
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(item.title)
+                                        .font(.system(size: 13.5, weight: .medium))
+                                        .foregroundColor(Brand.textPrimary)
+                                    Text(item.detail)
+                                        .font(.system(size: 11.5))
+                                        .foregroundColor(Brand.textMuted)
+                                        .lineSpacing(2)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                        }
+                    }
+                    .brandCard()
+
+                    Text(state.config?.about ?? "艺祥签是艺祥定制（YXDZ）自研的 iOS 应用签名与分发客户端，服务端部署在你自己的宝塔服务器。")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(Brand.textMuted)
+                        .lineSpacing(4)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(20)
+            }
+            .background(Brand.bgGradient.ignoresSafeArea())
+            .navigationTitle("关于")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { showAbout = false }.foregroundColor(Brand.cyan)
+                }
+            }
+        }
+        .yxqDetents(large: true)
+    }
+
+    private var aboutFeatures: [(icon: String, color: Color, title: String, detail: String)] {
+        [
+            ("square.stack.3d.up.fill", Brand.cyan, "软件源", "浏览、搜索应用，输入解锁码后直接下载到应用"),
+            ("checkmark.seal.fill", Brand.green, "本机签名", "导入 p12 与描述文件，本机签名并直接安装"),
+            ("key.fill", Brand.orange, "修改 P12 密码", "选择 p12，输入原密码和新密码后重新导出"),
+            ("iphone.gen3", Brand.cyan, "设备信息", "读取本机 UDID、机型、序列号与完整硬件参数"),
+            ("folder.fill", Color(hex: 0x3D8BFD), "文件管理", "管理 IPA、证书、描述文件和下载任务"),
+            ("shippingbox.fill", Brand.green, "应用砸壳", "从已安装应用提取可执行文件（开发中）"),
+            ("square.grid.2x2.fill", Color(hex: 0x3D8BFD), "插件库", "查看并注入插件（开发中）")
+        ]
+    }
+
+    private var appearanceSheet: some View {
+        AppNavigation {
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(["system", "light", "dark"], id: \.self) { key in
+                        Button {
+                            applyAppearance(key)
+                        } label: {
+                            HStack {
+                                Text(appearanceName(key))
+                                    .font(.system(size: 15))
+                                    .foregroundColor(Brand.textPrimary)
+                                Spacer()
+                                if appearance == key {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundColor(Brand.cyan)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 15)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        sep
+                    }
+                    Text("外观模式会影响整个 App 的字色与背景，部分自定义配色保持品牌色不变。")
+                        .font(.system(size: 11))
+                        .foregroundColor(Brand.textMuted)
+                        .padding(16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .background(Brand.bgGradient.ignoresSafeArea())
+            .navigationTitle("外观模式")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { showAppearance = false }.foregroundColor(Brand.cyan)
+                }
+            }
+        }
+        .yxqDetents(height: 330)
+    }
+
+    /// 外观模式：只写偏好值，配色由系统 trait 驱动（立即全局生效，不用手动同步）
+    private func applyAppearance(_ key: String) {
+        appearance = key
+    }
+
+    private var themeSheet: some View {
+        AppNavigation {
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("选择主题颜色")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundColor(Brand.textPrimary)
+                    Text("当前：\(AccentTheme.from(accentKey).name)")
+                        .font(.system(size: 13))
+                        .foregroundColor(Brand.textMuted)
+
+                    VStack(spacing: 10) {
+                        ForEach(AccentTheme.allCases) { theme in
+                            Button {
+                                accentKey = theme.rawValue
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Text(theme.name)
+                                        .font(.system(size: 15.5, weight: .medium))
+                                        .foregroundColor(theme.color)
+                                    if accentKey == theme.rawValue {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 13, weight: .bold))
+                                            .foregroundColor(theme.color)
+                                    }
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 15)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                                        .fill(Brand.cardLight)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                                                .stroke(accentKey == theme.rawValue ? theme.color.opacity(0.55) : Brand.stroke, lineWidth: 1)
+                                        )
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.top, 8)
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 8)
+                .padding(.bottom, 24)
+            }
+            .background(Brand.bgGradient.ignoresSafeArea())
+            .navigationTitle("主题颜色")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { showTheme = false }.foregroundColor(Brand.cyan)
+                }
+            }
+        }
+        .yxqDetents(large: true)
+    }
+
+    private var launchSheet: some View {
+        AppNavigation {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("当前启动图")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(Brand.textPrimary)
+                Text("App 使用内置的「艺祥签」品牌启动图（深底金印），暂时不支持替换成自定义图片。后续版本会支持从相册选择启动图并本地缓存。")
+                    .font(.system(size: 12))
+                    .foregroundColor(Brand.textMuted)
+                    .lineSpacing(4)
+                Spacer()
+            }
+            .padding(20)
+            .background(Brand.bgGradient.ignoresSafeArea())
+            .navigationTitle("启动图设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { showLaunch = false }.foregroundColor(Brand.cyan)
+                }
+            }
+        }
+        .yxqDetents(height: 300)
+    }
+
+    // MARK: - 动作
+
+    private func checkUpdate() {
+        Task {
+            await state.checkAppUpdate()
+            if state.appUpdate == nil {
+                state.showToast(.init(text: "已是最新版本 v\(AppEnv.appVersion)", isError: false))
+            } else {
+                state.updatePostponed = false
+            }
+        }
+    }
+}
+
+// MARK: - 设置页
+
+struct SettingsSheet: View {
+    @EnvironmentObject private var state: AppState
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        AppNavigation {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    SectionCard(title: "服务端地址") {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("地址由服务端后台统一配置，App 内不可修改。后台改完后，App 下次联网会自动切换。")
+                                .font(.system(size: 11))
+                                .foregroundColor(Brand.textMuted)
+                                .lineSpacing(3)
+                            Text(AppEnv.apiBaseURL.absoluteString)
+                                .font(.system(size: 12.5, design: .monospaced))
+                                .foregroundColor(Brand.textPrimary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(12)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(Brand.cardLight)
+                                )
+                        }
+                    }
+
+                    SectionCard(title: "签名引擎") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(state.config?.zsignReady == true ? Brand.green : Brand.orange)
+                                    .frame(width: 8, height: 8)
+                                Text(state.config?.zsignReady == true
+                                     ? "服务器 zsign 就绪"
+                                     : "服务器尚未安装 / 未找到 zsign，签名会失败")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(Brand.textSecond)
+                            }
+                            InfoRow(label: "服务器连通", value: state.isOffline ? "离线（用本地缓存）" : "正常")
+                            InfoRow(label: "当前地址", value: AppEnv.apiBaseURL.absoluteString, mono: true)
+                        }
+                    }
+
+                    SectionCard(title: "关于") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            InfoRow(label: "客户端", value: "艺祥签 \(state.config?.version?.version ?? state.appUpdate?.version ?? AppEnv.appVersion) (\(state.config?.version?.build ?? state.appUpdate?.build ?? AppEnv.appBuild))", mono: true)
+                            InfoRow(label: "品牌", value: "艺祥定制 YXDZ")
+                            Text(state.config?.about ?? "")
+                                .font(.system(size: 11))
+                                .foregroundColor(Brand.textMuted)
+                                .lineSpacing(3)
+                        }
+                    }
+                }
+                .padding(18)
+            }
+            .background(Brand.bgGradient.ignoresSafeArea())
+            .navigationTitle("设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }.foregroundColor(Brand.cyan)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 账号注册 / 登录
+
+@MainActor
+struct AccountView: View {
+    @EnvironmentObject private var state: AppState
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var mode = 0
+    @State private var username = ""
+    @State private var password = ""
+    @State private var qqEmail = ""
+    @State private var errorText: String?
+    @State private var loading = false
+
+    private var isRegister: Bool { mode == 0 }
+
+    var body: some View {
+        AppNavigation {
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 16) {
+                    header
+                    modeBar
+                    fields
+                    if let errorText {
+                        Text(errorText)
+                            .font(.system(size: 12))
+                            .foregroundColor(Brand.red)
+                            .lineSpacing(2)
+                    }
+                    PrimaryButton(title: loading ? "请稍候…" : (isRegister ? "注册并登录" : "登录"),
+                                  systemImage: isRegister ? "person.crop.circle.badge.plus" : "person.crop.circle.fill",
+                                  enabled: !loading,
+                                  loading: loading) {
+                        submit()
+                    }
+                    Text(isRegister
+                         ? "注册后才能获取本机 UDID 和使用签名。账号用于登录本平台，QQ 邮箱用于找回账号。"
+                         : "登录后会把当前设备绑定到这个账号，换机后需要重新获取 UDID。")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(Brand.textMuted)
+                        .lineSpacing(3)
+                }
+                .padding(18)
+            }
+            .background(Brand.bgGradient.ignoresSafeArea())
+            .navigationTitle(isRegister ? "注册账号" : "登录账号")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") {
+                        state.showAuth = false
+                        dismiss()
+                    }.foregroundColor(Brand.cyan)
+                }
+            }
+        }
+        .yxqDetents(large: true)
+        .onAppear {
+            let reason = state.authReason
+            if !reason.isEmpty {
+                errorText = reason
+            }
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 14) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Brand.gradient)
+                Image(systemName: "person.crop.circle.badge.checkmark")
+                    .font(.system(size: 28, weight: .semibold))
+                    .foregroundColor(.white)
+            }
+            .frame(width: 64, height: 64)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("艺祥账号")
+                    .font(.system(size: 19, weight: .bold))
+                    .foregroundColor(Brand.textPrimary)
+                Text("注册后获取 UDID · 签名 · 同步设备")
+                    .font(.system(size: 12))
+                    .foregroundColor(Brand.textSecond)
+            }
+            Spacer()
+        }
+    }
+
+    private var modeBar: some View {
+        HStack(spacing: 0) {
+            modeButton("注册", index: 0)
+            modeButton("登录", index: 1)
+        }
+        .padding(4)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Brand.cardLight)
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Brand.stroke, lineWidth: 1))
+        )
+    }
+
+    private func modeButton(_ title: String, index: Int) -> some View {
+        Button {
+            withAnimation(.easeOut(duration: 0.18)) {
+                mode = index
+                errorText = nil
+            }
+        } label: {
+            Text(title)
+                .font(.system(size: 13.5, weight: mode == index ? .semibold : .regular))
+                .foregroundColor(mode == index ? .white : Brand.textSecond)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 9)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(mode == index ? AnyShapeStyle(Brand.gradient) : AnyShapeStyle(Color.clear))
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var fields: some View {
+        VStack(spacing: 12) {
+            inputField(icon: "person.fill", placeholder: "账号（3-20 位字母、数字或下划线）", text: $username, secure: false)
+            inputField(icon: "lock.fill", placeholder: "密码（6-32 位）", text: $password, secure: true)
+            if isRegister {
+                inputField(icon: "envelope.fill", placeholder: "QQ 邮箱（例如 123456@qq.com）", text: $qqEmail, secure: false, keyboard: .emailAddress)
+            }
+        }
+    }
+
+    private func inputField(icon: String, placeholder: String, text: Binding<String>, secure: Bool, keyboard: UIKeyboardType = .default) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(Brand.textMuted)
+                .frame(width: 20)
+            if secure {
+                SecureField(placeholder, text: text)
+                    .font(.system(size: 13.5))
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+            } else {
+                TextField(placeholder, text: text)
+                    .font(.system(size: 13.5))
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(keyboard)
+            }
+        }
+        .padding(.horizontal, 13)
+        .frame(height: 48)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Brand.cardLight)
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Brand.stroke, lineWidth: 1))
+        )
+    }
+
+    private func submit() {
+        errorText = nil
+        let name = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mail = qqEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if isRegister {
+            guard name.range(of: #"^[A-Za-z0-9_]{3,20}$"#, options: .regularExpression) != nil else {
+                errorText = "账号需为 3-20 位字母、数字或下划线"
+                return
+            }
+            guard password.count >= 6, password.count <= 32 else {
+                errorText = "密码长度需为 6-32 位"
+                return
+            }
+            guard mail.range(of: #"^[0-9A-Za-z._%+\-]+@(qq\.com|foxmail\.com)$"#, options: .regularExpression) != nil else {
+                errorText = "请填写正确的 QQ 邮箱"
+                return
+            }
+        } else {
+            guard !name.isEmpty, !password.isEmpty else {
+                errorText = "请输入账号和密码"
+                return
+            }
+        }
+
+        loading = true
+        Task {
+            do {
+                if isRegister {
+                    _ = try await state.registerAccount(username: name, password: password, qqEmail: mail)
+                } else {
+                    _ = try await state.loginAccount(username: name, password: password)
+                }
+                let action = state.authAction
+                state.showAuth = false
+                state.authAction = ""
+                state.authReason = ""
+                dismiss()
+                if action == "udid" {
+                    try? await Task.sleep(nanoseconds: 700_000_000)
+                    state.openUdidInstallPage()
+                }
+            } catch {
+                errorText = error.localizedDescription
+            }
+            loading = false
+        }
+    }
+}
+

@@ -1,66 +1,115 @@
-name: Build Unsigned IPA
+name: Build 艺祥签 IPA
 
 on:
   workflow_dispatch:
     inputs:
-      src_url:
-        description: source zip url
+      mode:
+        description: "unsigned（未签名，配合 Sideloadly 自签）/ adhoc / enterprise"
+        required: true
+        default: unsigned
+      bundle_id:
+        description: "可选：覆盖 Bundle ID（留空则用工程里的 com.yxqsign.app）"
         required: false
-        default: local
+        default: ""
 
 jobs:
   build:
-    runs-on: macos-latest
-    timeout-minutes: 45
+    runs-on: macos-14
+    timeout-minutes: 40
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Fetch sources
-        env:
-          SRC_URL: ${{ inputs.src_url }}
-        run: |
-          if [ "$SRC_URL" = "local" ]; then
-            cp source.zip downloaded.zip
-          else
-            curl --http1.1 -sSL -o downloaded.zip "$SRC_URL"
-          fi
-          ls -l downloaded.zip | tee -a "$GITHUB_STEP_SUMMARY"
-          file downloaded.zip | tee -a "$GITHUB_STEP_SUMMARY"
-          rm -rf src && mkdir -p src
-          ditto -x -k downloaded.zip src 2>&1 | tail -5 | tee -a "$GITHUB_STEP_SUMMARY" || true
-          find src -maxdepth 3 -type d | head -40 | tee -a "$GITHUB_STEP_SUMMARY"
-
       - name: Show toolchain
-        run: xcodebuild -version | tee -a "$GITHUB_STEP_SUMMARY"
+        run: |
+          xcodebuild -version
+          xcode-select -p
+
+      - name: Import certificate & provisioning profile
+        if: ${{ inputs.mode != 'unsigned' }}
+        env:
+          P12_BASE64: ${{ secrets.P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          PROFILE_BASE64: ${{ secrets.PROFILE_BASE64 }}
+        run: bash scripts/import-signing.sh
 
       - name: Build unsigned IPA
+        if: ${{ inputs.mode == 'unsigned' }}
         run: |
-          set -o pipefail
-          PROJ=$(find src -maxdepth 4 -name "*.xcodeproj" | head -n 1)
-          echo "project: $PROJ" >> "$GITHUB_STEP_SUMMARY"
-          xcodebuild -list -project "$PROJ" > build-list.log 2>&1 || { echo "=== XCODEBUILD LIST FAILED ===" >> "$GITHUB_STEP_SUMMARY"; cat build-list.log >> "$GITHUB_STEP_SUMMARY"; cat build-list.log; exit 1; }
-          cat build-list.log >> "$GITHUB_STEP_SUMMARY"; cat build-list.log
-          SCHEME=艺祥签
-          echo "scheme: $SCHEME" >> "$GITHUB_STEP_SUMMARY"
-          xcodebuild -project "$PROJ" -scheme "$SCHEME" -configuration Release -destination "generic/platform=iOS" -archivePath build/App.xcarchive archive CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" EXPANDED_CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" > build.log 2>&1 || { echo "=== BUILD FAILED ===" >> "$GITHUB_STEP_SUMMARY"; grep -nE "error:|cannot find|no such module|BUILD FAILED|Command CompileSwift failed" build.log | tail -100 | tee -a "$GITHUB_STEP_SUMMARY" || true; echo "=== BUILD LOG TAIL ==="; tail -c 20000 build.log; exit 1; }
-          APP=$(find build/App.xcarchive/Products/Applications -maxdepth 1 -name "*.app" | head -n 1)
-          echo "app: $APP" >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          xcodebuild -project "艺祥签/艺祥签.xcodeproj" \
+                     -scheme "艺祥签" \
+                     -configuration Release \
+                     -sdk iphoneos \
+                     -archivePath build/App.xcarchive \
+                     archive \
+                     CODE_SIGNING_ALLOWED=NO \
+                     CODE_SIGNING_REQUIRED=NO \
+                     CODE_SIGN_IDENTITY="" \
+                     EXPANDED_CODE_SIGN_IDENTITY="" \
+                     DEVELOPMENT_TEAM=""
           mkdir -p build/Payload
-          cp -R "$APP" build/Payload/
+          cp -R "build/App.xcarchive/Products/Applications/艺祥签.app" build/Payload/
           cd build
-          zip -qry yixiangqian-unsigned.ipa Payload
-          ls -lh yixiangqian-unsigned.ipa >> "$GITHUB_STEP_SUMMARY"
+          zip -qry "艺祥签-unsigned.ipa" Payload
+          echo "== 产物 =="
+          ls -lh "艺祥签-unsigned.ipa"
+
+      - name: Build signed archive
+        if: ${{ inputs.mode != 'unsigned' }}
+        env:
+          TEAM_ID: ${{ secrets.TEAM_ID }}
+          OVERRIDE_BUNDLE_ID: ${{ inputs.bundle_id }}
+        run: |
+          set -euo pipefail
+          ARGS=(DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGN_STYLE=Manual "PROVISIONING_PROFILE_SPECIFIER=$PROFILE_NAME")
+          if [ -n "$OVERRIDE_BUNDLE_ID" ]; then
+            ARGS+=("PRODUCT_BUNDLE_IDENTIFIER=$OVERRIDE_BUNDLE_ID")
+          fi
+          xcodebuild -project "艺祥签/艺祥签.xcodeproj" \
+                     -scheme "艺祥签" \
+                     -configuration Release \
+                     -sdk iphoneos \
+                     -archivePath build/App.xcarchive \
+                     archive "${ARGS[@]}"
+
+      - name: Export signed IPA
+        if: ${{ inputs.mode != 'unsigned' }}
+        env:
+          TEAM_ID: ${{ secrets.TEAM_ID }}
+          MODE: ${{ inputs.mode }}
+          OVERRIDE_BUNDLE_ID: ${{ inputs.bundle_id }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, plistlib
+          bid = os.environ.get("OVERRIDE_BUNDLE_ID") or "com.yxqsign.app"
+          cfg = {
+              "method": os.environ["MODE"],
+              "signingStyle": "manual",
+              "teamID": os.environ["TEAM_ID"],
+              "provisioningProfiles": {bid: os.environ["PROFILE_NAME"]},
+              "stripSwiftSymbols": True,
+              "compileBitcode": False,
+              "destination": "export",
+          }
+          plistlib.dump(cfg, open("ExportOptions.plist", "wb"))
+          print(open("ExportOptions.plist").read())
+          PY
+          mkdir -p build/export
+          xcodebuild -exportArchive \
+                     -archivePath build/App.xcarchive \
+                     -exportPath build/export \
+                     -exportOptionsPlist ExportOptions.plist
+          ls -lh build/export
 
       - name: Upload IPA
-      
         uses: actions/upload-artifact@v4
         with:
-          name: yixiangqian-ipa
-          path: build/yixiangqian-unsigned.ipa
+          name: 艺祥签-ipa-${{ inputs.mode }}
+          path: |
+            build/艺祥签-unsigned.ipa
+            build/export/*.ipa
           if-no-files-found: error
-      - name: Show compile errors
-        if: failure()
-        run: |
-          echo "=== COMPILE ERRORS ===" >> "$GITHUB_STEP_SUMMARY"
-          grep -nE "error:|cannot find|no such module|BUILD FAILED|Command CompileSwift failed" build.log | tail -100 >> "$GITHUB_STEP_SUMMARY" || true
+          retention-days: 14

@@ -1,0 +1,2122 @@
+//
+//  LocalSign.swift
+//  艺祥签
+//
+//  本地签名：zsign 静态库直接编进 App，签名不再走服务器
+//
+
+import Foundation
+import SwiftUI
+import Compression
+import Network
+import Security
+import UniformTypeIdentifiers
+import UIKit
+
+// MARK: - 本地证书
+
+struct LocalCert: Codable, Identifiable, Equatable {
+    var id: String
+    var name: String
+    var p12Path: String
+    var provPath: String
+    var password: String
+    var bundleId: String
+    var teamId: String
+    var expireAt: String
+    var deviceCount: Int
+
+    /// 沙盒路径会随重装/更新变化，所以存相对路径，用的时候再解析成当前容器的绝对路径
+    var p12Resolved: String { LocalCertStore.resolve(p12Path) }
+    var provResolved: String { LocalCertStore.resolve(provPath) }
+
+    var hasP12: Bool { !p12Resolved.isEmpty }
+    var hasProfile: Bool { !provResolved.isEmpty }
+    var fileName: String { (p12Path as NSString).lastPathComponent }
+}
+
+enum LocalSignError: LocalizedError {
+    case noCert
+    case badPassword
+    case badProfile
+    case unzip
+    case signFailed(String)
+    case zip
+    case engineMissing
+
+    var errorDescription: String? {
+        switch self {
+        case .noCert: return "还没有导入证书，请到「文件 → 导入的证书」里导入 .p12 和 .mobileprovision"
+        case .badPassword: return "p12 密码不正确，无法读取私钥"
+        case .badProfile: return "描述文件缺失或无法解析"
+        case .unzip: return "IPA 解压失败，文件可能损坏"
+        case .signFailed(let s): return "本地签名失败：\(s)"
+        case .zip: return "签名后重新打包失败"
+        case .engineMissing: return "当前这个包还没启用本地签名引擎（zsign 静态库），下一版构建开启"
+        }
+    }
+}
+
+@MainActor
+final class LocalCertStore: ObservableObject {
+    static let shared = LocalCertStore()
+
+    @Published private(set) var items: [LocalCert] = []
+
+    private let key = "yxq.local.certs"
+
+    nonisolated static var documents: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
+    nonisolated static var certsDir: URL {
+        let d = documents.appendingPathComponent("Certs", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: d.path) {
+            try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        }
+        return d
+    }
+
+    private var dir: URL { Self.certsDir }
+
+    /// 相对路径或旧版绝对路径 → 当前容器里的真实路径（找不到返回空串）
+    nonisolated static func resolve(_ path: String) -> String {
+        guard !path.isEmpty else { return "" }
+        let fm = FileManager.default
+        let name = (path as NSString).lastPathComponent
+        if path.hasPrefix("/") {
+            if fm.fileExists(atPath: path) { return path }
+            let cand = certsDir.appendingPathComponent(name).path
+            if fm.fileExists(atPath: cand) { return cand }
+            // 兼容旧版把证书存在别处的情况，全盘找一次
+            if let found = find(name: name, in: documents) { return found.path }
+            return ""
+        }
+        let cand = documents.appendingPathComponent(path).path
+        if fm.fileExists(atPath: cand) { return cand }
+        let c2 = certsDir.appendingPathComponent(name).path
+        return fm.fileExists(atPath: c2) ? c2 : ""
+    }
+
+    nonisolated private static func find(name: String, in dir: URL, depth: Int = 3) -> URL? {
+        guard depth >= 0 else { return nil }
+        let fm = FileManager.default
+        let list = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [])) ?? []
+        for u in list {
+            if u.lastPathComponent == name { return u }
+        }
+        for u in list where (try? u.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
+            if let r = find(name: name, in: u, depth: depth - 1) { return r }
+        }
+        return nil
+    }
+
+    init() { load() }
+
+    private func load() {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let list = try? JSONDecoder().decode([LocalCert].self, from: data) else { return }
+        var changed = false
+        items = list.map { c in
+            var c = c
+            if c.p12Path.hasPrefix("/") && LocalCertStore.resolve(c.p12Path).isEmpty {
+                c.p12Path = "Certs/" + (c.p12Path as NSString).lastPathComponent
+                changed = true
+            }
+            if c.provPath.hasPrefix("/") && LocalCertStore.resolve(c.provPath).isEmpty {
+                c.provPath = "Certs/" + (c.provPath as NSString).lastPathComponent
+                changed = true
+            }
+            return c
+        }
+        items = dedupe(items)
+        if changed || items.count != list.count { save() }
+    }
+
+    /// 同一本证书可能被自动导入多次：按 team + bundleId + 到期时间 + 名称 去重，保留最早一条
+    private func dedupe(_ list: [LocalCert]) -> [LocalCert] {
+        var seen = Set<String>()
+        var kept: [LocalCert] = []
+        let fm = FileManager.default
+        for cert in list {
+            let key = [cert.teamId, cert.bundleId, cert.expireAt, cert.name]
+                .joined(separator: "|").lowercased()
+            if seen.contains(key) {
+                // 清掉重复项自己的 p12 / mobileprovision，避免沙盒里越积越多
+                for p in [cert.p12Resolved, cert.provResolved] where !p.isEmpty {
+                    let used = kept.contains { $0.p12Resolved == p || $0.provResolved == p }
+                    if !used { try? fm.removeItem(atPath: p) }
+                }
+                continue
+            }
+            seen.insert(key)
+            kept.append(cert)
+        }
+        return kept
+    }
+
+    private func save() {
+        if let data = try? JSONEncoder().encode(items) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+
+    private func copy(_ url: URL, ext: String, uid: String) throws -> URL {
+        let dst = dir.appendingPathComponent("\(uid).\(ext)")
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        if FileManager.default.fileExists(atPath: dst.path) {
+            try FileManager.default.removeItem(at: dst)
+        }
+        try FileManager.default.copyItem(at: url, to: dst)
+        return dst
+    }
+
+    func importCert(p12: URL, prov: URL?, password: String) throws -> LocalCert {
+        let uid = UUID().uuidString
+        let dstP12 = try copy(p12, ext: "p12", uid: uid)
+        let info = try Self.parseP12(dstP12, password: password)
+
+        var dstProv = ""
+        var bundleId = ""
+        var team = info.teamId
+        var expire = info.expireAt
+        var devices = 0
+        var name = info.name
+
+        if let prov {
+            let dst = try copy(prov, ext: "mobileprovision", uid: uid)
+            dstProv = "Certs/\(uid).mobileprovision"
+            let meta = try Self.parseProvision(dst)
+            bundleId = meta.bundleId
+            if !meta.teamId.isEmpty { team = meta.teamId }
+            if !meta.expireAt.isEmpty { expire = meta.expireAt }
+            devices = meta.devices
+            if name.isEmpty { name = meta.name }
+        }
+
+        if let existing = items.first(where: {
+            $0.teamId == team && $0.bundleId == bundleId &&
+            $0.expireAt == expire && $0.name == name
+        }), existing.hasP12 {
+            // 这次解析出来的是同一本证书，直接复用，不再新增第二张卡片
+            try? FileManager.default.removeItem(at: dstP12)
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent("\(uid).mobileprovision"))
+            return existing
+        }
+
+        let cert = LocalCert(id: uid, name: name.isEmpty ? "本地证书" : name,
+                             p12Path: "Certs/\(uid).p12", provPath: dstProv,
+                             password: password, bundleId: bundleId, teamId: team,
+                             expireAt: expire, deviceCount: devices)
+        items.insert(cert, at: 0)
+        save()
+        return cert
+    }
+
+    /// 给已有证书补/换描述文件（旧版路径失效时也能救回来）
+    @discardableResult
+    func attachProfile(_ url: URL, to cert: LocalCert) throws -> LocalCert {
+        let dst = dir.appendingPathComponent("\(cert.id).mobileprovision")
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        if FileManager.default.fileExists(atPath: dst.path) {
+            try FileManager.default.removeItem(at: dst)
+        }
+        try FileManager.default.copyItem(at: url, to: dst)
+        let meta = try Self.parseProvision(dst)
+
+        var c = cert
+        c.provPath = "Certs/\(cert.id).mobileprovision"
+        c.bundleId = meta.bundleId
+        if !meta.teamId.isEmpty { c.teamId = meta.teamId }
+        if !meta.expireAt.isEmpty { c.expireAt = meta.expireAt }
+        c.deviceCount = meta.devices
+        if let idx = items.firstIndex(where: { $0.id == cert.id }) {
+            items[idx] = c
+            save()
+        }
+        return c
+    }
+
+    func remove(_ c: LocalCert) {
+        let p12 = c.p12Resolved.isEmpty
+            ? dir.appendingPathComponent("\(c.id).p12").path
+            : c.p12Resolved
+        let prov = c.provResolved.isEmpty
+            ? dir.appendingPathComponent("\(c.id).mobileprovision").path
+            : c.provResolved
+        try? FileManager.default.removeItem(atPath: p12)
+        try? FileManager.default.removeItem(atPath: prov)
+        items.removeAll { $0.id == c.id }
+        save()
+    }
+
+    /// 从回收站恢复
+    func restore(_ c: LocalCert) {
+        if !items.contains(where: { $0.id == c.id }) {
+            items.append(c)
+            save()
+        }
+    }
+
+    // MARK: 解析
+
+    struct P12Info { var name: String; var teamId: String; var expireAt: String }
+
+    static func parseP12(_ url: URL, password: String) throws -> P12Info {
+        var data = try Data(contentsOf: url)
+        var items: CFArray?
+        let opts = [kSecImportExportPassphrase as String: password]
+        var status = SecPKCS12Import(data as CFData, opts as CFDictionary, &items)
+
+        // iOS 15 的 SecPKCS12Import 不认 AES-256 / PBES2 的 p12（证书站导出的就是这种），
+        // 先用自带 OpenSSL 转成旧版 3DES，再重新导入。
+        if status != errSecSuccess {
+            let legacy = FileManager.default.temporaryDirectory
+                .appendingPathComponent("legacy-\(UUID().uuidString).p12")
+            if yxq_p12_to_legacy(url.path, legacy.path, password) == 0,
+               let converted = try? Data(contentsOf: legacy) {
+                data = converted
+                items = nil
+                status = SecPKCS12Import(data as CFData, opts as CFDictionary, &items)
+            }
+            try? FileManager.default.removeItem(at: legacy)
+        }
+
+        guard status == errSecSuccess,
+              let arr = items as? [[String: Any]],
+              let first = arr.first,
+              let idAny = first[kSecImportItemIdentity as String] else {
+            throw LocalSignError.badPassword
+        }
+        let identity = idAny as! SecIdentity
+        var certRef: SecCertificate?
+        SecIdentityCopyCertificate(identity, &certRef)
+        guard let cert = certRef else { return P12Info(name: "本地证书", teamId: "", expireAt: "") }
+
+        var name = SecCertificateCopySubjectSummary(cert) as String? ?? "本地证书"
+        var team = ""
+        if let l = name.lastIndex(of: "("), let r = name.lastIndex(of: ")"), l < r {
+            team = String(name[name.index(after: l)..<r])
+        }
+        var expire = ""
+
+        if name.isEmpty { name = "本地证书" }
+        return P12Info(name: name, teamId: team, expireAt: expire)
+    }
+
+    static func parseProvision(_ url: URL) throws -> (name: String, bundleId: String, teamId: String, expireAt: String, devices: Int) {
+        let data = try Data(contentsOf: url)
+        let open = "<?xml".data(using: .utf8)!
+        let close = "</plist>".data(using: .utf8)!
+        guard let s = data.range(of: open),
+              let e = data.range(of: close),
+              s.lowerBound < e.upperBound else {
+            throw LocalSignError.badProfile
+        }
+        // 必须把 </plist> 一起截进去，否则 PropertyListSerialization 会认为 XML 不完整
+        let sub = data.subdata(in: s.lowerBound..<e.upperBound)
+        guard let dict = try PropertyListSerialization.propertyList(from: sub, options: [], format: nil) as? [String: Any] else {
+            throw LocalSignError.badProfile
+        }
+        let name = dict["Name"] as? String ?? ""
+        let team = (dict["TeamIdentifier"] as? [String])?.first ?? ""
+        var expire = ""
+        if let d = dict["ExpirationDate"] as? Date { expire = shortDateString(d) }
+        let devices = (dict["ProvisionedDevices"] as? [String])?.count ?? 0
+        let ent = dict["Entitlements"] as? [String: Any]
+        let appId = ent?["application-identifier"] as? String ?? ""
+        var bundle = ""
+        if let dot = appId.firstIndex(of: ".") {
+            bundle = String(appId[appId.index(after: dot)...])
+        }
+        return (name, bundle, team, expire, devices)
+    }
+}
+
+func shortDateString(_ d: Date) -> String {
+    let f = DateFormatter()
+    f.dateFormat = "yyyy-MM-dd"
+    return f.string(from: d)
+}
+
+// MARK: - 本地签名器
+
+struct LocalSignResult {
+    let ipa: URL
+    let bundleId: String
+    let version: String
+    let name: String
+}
+
+/// 注入插件放哪里
+enum InjectDir: String, CaseIterable, Identifiable {
+    case appRoot = "/"
+    case frameworks = "Frameworks/"
+    var id: String { rawValue }
+    var folder: String { self == .appRoot ? "" : "Frameworks" }
+}
+
+/// dylib 的 LC_LOAD_DYLIB 路径写法
+enum InjectPathMode: String, CaseIterable, Identifiable {
+    case executable = "@executable"
+    case loader = "@loader"
+    case rpath = "@rpath"
+    var id: String { rawValue }
+}
+
+/// 签名前可调的全部设置
+struct SignOptions {
+    var displayName = ""
+    var bundleId = ""
+    var version = ""
+    var minOS = ""
+    var iconPath = ""
+
+    var enableDocs = false
+    var removePlugins = false
+    var removeWatch = false
+    var removeUISupported = false
+    var ipadFullScreen = false
+    var removeURLTypes = false
+    var removeProvision = false
+    /// 删除包内已有 Frameworks 目录（常用于清掉旧的第三方框架，再重新注入）
+    var removeFrameworks = false
+    /// 修复白图标：补齐 AppIcon 文件名与 Info.plist 里的图标声明
+    var fixWhiteIcon = false
+    /// 清理已知越狱依赖文件（CydiaSubstrate / ElleKit / libhooker 等）
+    var cleanJailbreak = false
+    var multiOpen = false
+    /// 只改 Info.plist / 图标 / 插件，不做重签名
+    var modifyOnly = false
+
+    var weakInject = false
+    var injectPath: InjectPathMode = .rpath
+    var injectDir: InjectDir = .frameworks
+    var injectFiles: [String] = []
+    /// 签名时按相对路径移除包内已有插件（原生列表里点 X 标记）
+    var removedNativePlugins: Set<String> = []
+    /// 同时从 Mach-O Load Command 里摘掉的 install name（避免文件删了、主程序还去找）
+    var removedInstallNames: [String] = []
+
+    /// 1 = 速度快，9 = 体积小
+    var zipLevel = 9
+
+    /// dylib 的 LC_LOAD_DYLIB 写法；@rpath 模式文件仍按 injectDir 放置
+    func installName(_ name: String) -> String {
+        let folder = injectDir == .appRoot ? "" : "Frameworks/"
+        switch injectPath {
+        case .executable: return "@executable_path/\(folder)\(name)"
+        case .loader:     return "@loader_path/\(folder)\(name)"
+        case .rpath:      return "@rpath/\(name)"
+        }
+    }
+
+    /// framework 必须放在 Frameworks/，只切换路径前缀
+    func frameworkInstallName(_ framework: String, binary: String) -> String {
+        switch injectPath {
+        case .executable: return "@executable_path/Frameworks/\(framework)/\(binary)"
+        case .loader:     return "@loader_path/Frameworks/\(framework)/\(binary)"
+        case .rpath:      return "@rpath/\(framework)/\(binary)"
+        }
+    }
+}
+
+final class IconPathBox: @unchecked Sendable {
+    var path: String?
+}
+
+struct BundlePlugin: Identifiable, Hashable {
+    let name: String
+    let kind: String
+    let path: String
+    /// 相对 .app 的路径，例如 Frameworks/XXX.framework、PlugIns/XXX.appex
+    let relPath: String
+    var dependencies: [String] = []
+    var installName: String = ""
+    var id: String { relPath }
+
+    var displayDependencies: [String] {
+        var seen = Set<String>()
+        return dependencies.compactMap { raw in
+            let short = MachOInfo.shortName(raw)
+            let lower = raw.lowercased()
+            if lower.hasPrefix("/usr/lib/") || lower.hasPrefix("/system/library/") ||
+                lower.hasPrefix("@rpath/libswift") || lower.hasPrefix("@executable_path/frameworks/libswift") {
+                return nil
+            }
+            let base = short.lowercased()
+            if base.hasPrefix("libswift") || base == "libobjc" || base == "libsystem" ||
+                base.hasPrefix("libc++") || base.hasPrefix("libz.") || base.hasPrefix("libsqlite") ||
+                base.hasPrefix("libxml") || base.hasPrefix("libembedded") || base.hasPrefix("libllvm") ||
+                base.hasPrefix("libclang") {
+                return nil
+            }
+            if !installName.isEmpty, raw == installName { return nil }
+            return seen.insert(short).inserted ? short : nil
+        }
+    }
+}
+
+final class LocalSigner {
+    static let shared = LocalSigner()
+
+    /// zsign 静态库已经编进这个包，引擎常驻可用
+    static var engineReady: Bool { true }
+
+    func sign(ipa: URL,
+              cert: LocalCert?,
+              options: SignOptions) async throws -> LocalSignResult {
+        let p12 = cert?.p12Resolved ?? ""
+        let prov = cert?.provResolved ?? ""
+        let password = cert?.password ?? ""
+        let certBundle = cert?.bundleId ?? ""
+
+        if !options.modifyOnly {
+            guard cert != nil else { throw LocalSignError.noCert }
+            guard !p12.isEmpty else { throw LocalSignError.noCert }
+            guard !prov.isEmpty else { throw LocalSignError.badProfile }
+        }
+
+        let fm = FileManager.default
+        let signedDir = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Signed", isDirectory: true)
+        try? fm.createDirectory(at: signedDir, withIntermediateDirectories: true)
+
+        let stamp = Int(Date().timeIntervalSince1970)
+        let baseName = options.displayName.isEmpty ? ipa.deletingPathExtension().lastPathComponent : options.displayName
+        let suffix = options.modifyOnly ? "-修改" : ""
+        let out = signedDir.appendingPathComponent("\(Self.safeName(baseName))-\(stamp)\(suffix).ipa")
+        let work = fm.temporaryDirectory.appendingPathComponent("sign-\(UUID().uuidString)")
+        try fm.createDirectory(at: work, withIntermediateDirectories: true)
+        let log = work.appendingPathComponent("zsign.log")
+        let unpack = work.appendingPathComponent("unpack")
+
+        var bidText = options.bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if options.multiOpen && !bidText.isEmpty { bidText += ".duokai" }
+        let bid = bidText
+
+        let iconBox = IconPathBox()
+        let result: LocalSignResult = try await Task.detached(priority: .userInitiated) { () -> LocalSignResult in
+            _ = yxq_log_to(log.path)
+            defer { try? FileManager.default.removeItem(at: work) }
+
+            guard yxq_unzip(ipa.path, unpack.path) == 0 else { throw LocalSignError.unzip }
+
+            let payload = unpack.appendingPathComponent("Payload")
+            let apps = (try? FileManager.default.contentsOfDirectory(at: payload, includingPropertiesForKeys: nil, options: [])) ?? []
+            guard let app = apps.first(where: { $0.pathExtension.lowercased() == "app" }) else {
+                throw LocalSignError.unzip
+            }
+
+            // 先做包结构清理 / 图标 / Info.plist，再放插件并注入；两条路共用
+            try Self.applyEdits(app, options: options, bundleId: bid)
+            if !options.injectFiles.isEmpty {
+                try Self.placePlugins(app, options: options)
+            }
+
+            if options.modifyOnly {
+                // 只改包、不重签
+                guard yxq_zip(unpack.path, out.path, Int32(options.zipLevel)) == 0 else { throw LocalSignError.zip }
+                let info = Self.readInfo(app)
+                iconBox.path = Self.exportIcon(app: app, destDir: signedDir, key: stamp)
+                return LocalSignResult(ipa: out,
+                                       bundleId: info.bundleId.isEmpty ? certBundle : info.bundleId,
+                                       version: info.version,
+                                       name: info.name.isEmpty ? baseName : info.name)
+            }
+
+            // 真正签名（zsign 静态库在设备内跑）
+            let removeNames = options.removedInstallNames.joined(separator: "\n")
+            let code = yxq_sign(app.path,
+                               p12, password, prov,
+                               bid, options.displayName, options.version,
+                               options.minOS, options.iconPath,
+                               removeNames,
+                               options.weakInject ? 1 : 0,
+                               options.removePlugins ? 1 : 0,
+                               options.removeWatch ? 1 : 0,
+                               options.removeUISupported ? 1 : 0,
+                               options.enableDocs ? 1 : 0,
+                               options.removeProvision ? 1 : 0)
+            guard code == 0 else {
+                let txt = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+                throw LocalSignError.signFailed(Self.tail(txt))
+            }
+
+            guard yxq_zip(unpack.path, out.path, Int32(options.zipLevel)) == 0 else { throw LocalSignError.zip }
+
+            let info = Self.readInfo(app)
+            iconBox.path = Self.exportIcon(app: app, destDir: signedDir, key: stamp)
+            return LocalSignResult(ipa: out,
+                                   bundleId: info.bundleId.isEmpty ? certBundle : info.bundleId,
+                                   version: info.version,
+                                   name: info.name.isEmpty ? baseName : info.name)
+        }.value
+
+        // 给产物写一份同名 .json 元信息，列表里直接读，不用解包
+        var meta: [String: Any] = [
+            "name": result.name,
+            "bundleId": result.bundleId,
+            "version": result.version,
+            "time": Int(Date().timeIntervalSince1970),
+            "modifyOnly": options.modifyOnly
+        ]
+        if let icon = iconBox.path { meta["iconPath"] = icon }
+        if let d = try? JSONSerialization.data(withJSONObject: meta, options: []) {
+            try? d.write(to: out.deletingPathExtension().appendingPathExtension("json"))
+        }
+
+        return result
+    }
+
+    /// 读取签名产物信息；老产物没图标时现场解包抽一次并写回 json
+    static func signedItem(_ ipa: URL) -> SignedItem {
+        let base = ipa.deletingPathExtension().lastPathComponent
+        let jsonURL = ipa.deletingPathExtension().appendingPathExtension("json")
+        var name = base
+        var bundleId = ""
+        var version = "1.0"
+        var iconPath: String?
+        var modifyOnly = false
+
+        if let d = try? Data(contentsOf: jsonURL),
+           let m = try? JSONSerialization.jsonObject(with: d, options: []) as? [String: Any] {
+            name = m["name"] as? String ?? base
+            bundleId = m["bundleId"] as? String ?? ""
+            version = m["version"] as? String ?? "1.0"
+            iconPath = m["iconPath"] as? String
+            modifyOnly = m["modifyOnly"] as? Bool ?? false
+        }
+
+        if let p = iconPath, FileManager.default.fileExists(atPath: p) {
+            // 有就用
+        } else {
+            let info = inspectIPA(ipa)
+            if bundleId.isEmpty { bundleId = info.bundleId }
+            if info.version != "1.0" { version = info.version }
+            if info.name != base { name = info.name }
+            if let src = info.iconPath {
+                let dir = ipa.deletingLastPathComponent().appendingPathComponent("icons", isDirectory: true)
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let dst = dir.appendingPathComponent(base + ".png")
+                try? FileManager.default.removeItem(at: dst)
+                if (try? FileManager.default.copyItem(atPath: src, toPath: dst.path)) != nil {
+                    iconPath = dst.path
+                }
+            }
+            var m: [String: Any] = ["name": name, "bundleId": bundleId, "version": version, "modifyOnly": modifyOnly]
+            if let iconPath { m["iconPath"] = iconPath }
+            if let d = try? JSONSerialization.data(withJSONObject: m, options: []) {
+                try? d.write(to: jsonURL)
+            }
+        }
+
+        return SignedItem(url: ipa, name: name, bundleId: bundleId, version: version, iconPath: iconPath, modifyOnly: modifyOnly)
+    }
+
+    /// 读取签名产物的元信息（名称 / bundleId / 版本）
+    static func readMeta(_ ipa: URL) -> (name: String, bundleId: String, version: String) {
+        let url = ipa.deletingPathExtension().appendingPathExtension("json")
+        guard let d = try? Data(contentsOf: url),
+              let m = try? JSONSerialization.jsonObject(with: d, options: []) as? [String: Any] else {
+            return (ipa.deletingPathExtension().lastPathComponent, "", "1.0")
+        }
+        return (m["name"] as? String ?? ipa.deletingPathExtension().lastPathComponent,
+                m["bundleId"] as? String ?? "",
+                m["version"] as? String ?? "1.0")
+    }
+
+    /// 老产物没有 .json 时，现场解包读一次 Info.plist 拿 bundleId（安装用）
+    static func bundleInfo(_ ipa: URL) -> (name: String, bundleId: String, version: String) {
+        let i = inspectIPA(ipa)
+        return (i.name, i.bundleId, i.version)
+    }
+
+    /// 读 IPA 的真实名称 / bundleId / 版本 / 可执行文件 / 最低系统，并把图标抽到本地
+    static func inspectIPA(_ ipa: URL) -> (name: String, bundleId: String, version: String, exe: String, minOS: String, iconPath: String?) {
+        let fm = FileManager.default
+        let fallbackName = ipa.deletingPathExtension().lastPathComponent
+        let work = fm.temporaryDirectory.appendingPathComponent("inspect-\(UUID().uuidString)")
+        try? fm.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: work) }
+
+        guard yxq_unzip(ipa.path, work.path) == 0 else {
+            return (fallbackName, "", "1.0", "", "", nil)
+        }
+        let payload = work.appendingPathComponent("Payload")
+        let apps = (try? fm.contentsOfDirectory(at: payload, includingPropertiesForKeys: nil, options: [])) ?? []
+        guard let app = apps.first(where: { $0.pathExtension.lowercased() == "app" }) else {
+            return (fallbackName, "", "1.0", "", "", nil)
+        }
+
+        let infoURL = app.appendingPathComponent("Info.plist")
+        guard let d = try? Data(contentsOf: infoURL),
+              let any = try? PropertyListSerialization.propertyList(from: d, options: [], format: nil),
+              let pl = any as? [String: Any] else {
+            return (fallbackName, "", "1.0", "", "", nil)
+        }
+
+        let name = (pl["CFBundleDisplayName"] as? String)
+            ?? (pl["CFBundleName"] as? String)
+            ?? fallbackName
+        let bid = pl["CFBundleIdentifier"] as? String ?? ""
+        let ver = (pl["CFBundleShortVersionString"] as? String)
+            ?? (pl["CFBundleVersion"] as? String) ?? "1.0"
+        let exe = pl["CFBundleExecutable"] as? String ?? ""
+        let minOS = pl["MinimumOSVersion"] as? String ?? ""
+
+        // 图标：CFBundleIcons → CFBundlePrimaryIcon → CFBundleIconFiles 的最后一个
+        var iconName: String?
+        if let icons = pl["CFBundleIcons"] as? [String: Any],
+           let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],
+           let files = primary["CFBundleIconFiles"] as? [String],
+           let last = files.last {
+            iconName = last
+        }
+        if iconName == nil, let files = pl["CFBundleIconFiles"] as? [String] {
+            iconName = files.last
+        }
+        if iconName == nil,
+           let icons = pl["CFBundleIcons"] as? [String: Any],
+           let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],
+           let names = primary["CFBundleIconName"] as? String {
+            iconName = names
+        }
+
+        var iconPath: String?
+        if let iconName {
+            let contents = (try? fm.contentsOfDirectory(at: app, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+            let match = contents.first { url in
+                let base = url.deletingPathExtension().lastPathComponent
+                let clean = base.replacingOccurrences(of: "@2x", with: "").replacingOccurrences(of: "@3x", with: "")
+                return url.pathExtension.lowercased() == "png" && (clean == iconName || base == iconName)
+            }
+            if let match {
+                let dir = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                    .appendingPathComponent("Pending/icons", isDirectory: true)
+                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                let dst = dir.appendingPathComponent("\(UUID().uuidString).png")
+                if (try? fm.copyItem(at: match, to: dst)) != nil {
+                    iconPath = dst.path
+                }
+            }
+        }
+
+        return (name, bid, ver, exe, minOS, iconPath)
+    }
+
+    /// 列出 IPA 内已有的插件（appex / framework / dylib），用于签名页「原生」列表
+    static func scanBundlePlugins(_ ipa: URL) -> [BundlePlugin] {
+        scanBundleDetail(ipa).plugins
+    }
+
+    struct BundleScan {
+        var plugins: [BundlePlugin] = []
+        var injected: [BundlePlugin] = []
+        var rpaths: [String] = []
+        var unzipCode: Int32 = 0
+        var appFound: Bool = false
+    }
+
+    static func scanBundleDetail(_ ipa: URL, exeName: String = "") -> BundleScan {
+        // 先用 ZIP 目录做“秒扫”：不解压、不占内存，先把包内插件列出来。
+        // 微信这种 500MB 主程序的包，真正解压扫描很容易卡死；以目录结果为准。
+        let indexed = zipPlugins(ipa)
+        let large = indexed.count > 0 && isLargeIPA(ipa)
+        if large {
+            return BundleScan(plugins: indexed.filter { $0.kind != "dylib" },
+                              injected: indexed.filter { $0.kind == "dylib" },
+                              rpaths: [], unzipCode: 0, appFound: true)
+        }
+
+        // 小包继续解压读依赖；大包走上面的目录秒扫，避免 500MB 主程序把内存打满。
+        let staged = stageBundlePlugins(ipa, exeName: exeName)
+        defer { try? FileManager.default.removeItem(at: staged.dir) }
+        var merged = staged.items
+        let existing = Set(merged.map { $0.relPath })
+        merged.append(contentsOf: indexed.filter { !existing.contains($0.relPath) })
+        return BundleScan(plugins: merged.filter { $0.kind != "dylib" },
+                          injected: merged.filter { $0.kind == "dylib" },
+                          rpaths: staged.rpaths,
+                          unzipCode: staged.code,
+                          appFound: staged.appFound || !indexed.isEmpty)
+    }
+
+    private static func isLargeIPA(_ ipa: URL) -> Bool {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: ipa.path)
+        let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+        return size > 50 * 1024 * 1024
+    }
+
+    /// 不解压的兜底扫描：直接读 ZIP 目录，先把插件名字列出来。
+    /// 依赖胶囊需要解压后才能读；但至少不会因为主程序太大而整页空白。
+    static func zipPlugins(_ ipa: URL) -> [BundlePlugin] {
+        let raw = yxq_zip_list(ipa.path)
+        guard !raw.isEmpty else { return [] }
+        var out: [BundlePlugin] = []
+        var seen = Set<String>()
+        for line in raw.split(separator: "\n") {
+            let fields = line.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
+            guard let first = fields.first else { continue }
+            let name = String(first)
+            let parts = name.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            guard parts.count >= 3, parts[0] == "Payload", parts[1].lowercased().hasSuffix(".app") else { continue }
+            let rest = Array(parts.dropFirst(2))
+            var pluginName = ""
+            var kind = ""
+            var rel = ""
+            if rest.count == 2, rest[0] == "Frameworks", rest[1].lowercased().hasSuffix(".dylib") {
+                pluginName = rest[1]
+                kind = "dylib"
+                rel = "Frameworks/\(rest[1])"
+            } else if rest.count >= 3, rest[0] == "Frameworks", rest[1].lowercased().hasSuffix(".framework") {
+                pluginName = String(rest[1].dropLast(10))
+                kind = "Framework"
+                rel = "Frameworks/\(rest[1])"
+            } else if rest.count >= 2, rest[0] == "PlugIns", rest[1].lowercased().hasSuffix(".appex") {
+                pluginName = String(rest[1].dropLast(6))
+                kind = "扩展"
+                rel = "PlugIns/\(rest[1])"
+            } else if rest.count == 1, rest[0].lowercased().hasSuffix(".dylib") {
+                pluginName = rest[0]
+                kind = "dylib"
+                rel = rest[0]
+            } else {
+                continue
+            }
+            guard !pluginName.isEmpty, !seen.contains(rel) else { continue }
+            seen.insert(rel)
+            out.append(BundlePlugin(name: pluginName, kind: kind, path: ipa.path,
+                                    relPath: rel, dependencies: [], installName: ""))
+        }
+        return out.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    /// 解包到临时目录并返回插件；只解扫描需要的目录，别把 500MB 主程序全读进内存。
+    static func stageBundlePlugins(_ ipa: URL, exeName: String = "") -> (dir: URL, items: [BundlePlugin], rpaths: [String], code: Int32, appFound: Bool) {
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory.appendingPathComponent("plugins-\(UUID().uuidString)")
+        try? fm.createDirectory(at: work, withIntermediateDirectories: true)
+        let code = yxq_unzip_scan(ipa.path, work.path, exeName)
+        guard code == 0 else { return (work, [], [], code, false) }
+        let payload = work.appendingPathComponent("Payload")
+        let apps = (try? fm.contentsOfDirectory(at: payload, includingPropertiesForKeys: nil)) ?? []
+        guard let app = apps.first(where: { $0.pathExtension.lowercased() == "app" }) else { return (work, [], [], 0, false) }
+
+        var list: [BundlePlugin] = []
+        let appPrefix = app.path.hasSuffix("/") ? app.path : app.path + "/"
+        func relPath(_ p: String) -> String {
+            p.hasPrefix(appPrefix) ? String(p.dropFirst(appPrefix.count)) : URL(fileURLWithPath: p).lastPathComponent
+        }
+        func makePlugin(_ item: URL, name: String, kind: String) -> BundlePlugin {
+            let info = MachOInspector.inspect(MachOInspector.pluginBinary(item))
+            return BundlePlugin(name: name, kind: kind, path: item.path,
+                                relPath: relPath(item.path),
+                                dependencies: info.displayDependencies,
+                                installName: info.installName)
+        }
+
+        let plugins = app.appendingPathComponent("PlugIns")
+        for item in (try? fm.contentsOfDirectory(at: plugins, includingPropertiesForKeys: nil)) ?? [] {
+            if item.pathExtension.lowercased() == "appex" {
+                list.append(makePlugin(item, name: item.deletingPathExtension().lastPathComponent, kind: "扩展"))
+            }
+        }
+        let frameworks = app.appendingPathComponent("Frameworks")
+        for item in (try? fm.contentsOfDirectory(at: frameworks, includingPropertiesForKeys: nil)) ?? [] {
+            let ext = item.pathExtension.lowercased()
+            if ext == "framework" {
+                list.append(makePlugin(item, name: item.deletingPathExtension().lastPathComponent, kind: "Framework"))
+            } else if ext == "dylib" {
+                list.append(makePlugin(item, name: item.lastPathComponent, kind: "dylib"))
+            }
+        }
+        for item in (try? fm.contentsOfDirectory(at: app, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? [] {
+            if item.pathExtension.lowercased() == "dylib" {
+                list.append(makePlugin(item, name: item.lastPathComponent, kind: "dylib"))
+            }
+        }
+        // 去重，系统 Swift/Objective-C 库不展示
+        let filtered = Array(Set(list.filter {
+            !$0.name.hasPrefix("libswift") && $0.name != "libobjc" && $0.name != "libSystem"
+        })).sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+
+        let rpaths: [String]
+        if let exe = mainExecutable(app) {
+            rpaths = MachOInspector.inspect(exe).rpaths
+        } else {
+            rpaths = []
+        }
+        return (work, filtered, rpaths, 0, true)
+    }
+
+    /// 从 .app 里找主图标 PNG 的原始文件
+    static func iconSourceURL(app: URL) -> URL? {
+        let infoURL = app.appendingPathComponent("Info.plist")
+        guard let d = try? Data(contentsOf: infoURL),
+              let any = try? PropertyListSerialization.propertyList(from: d, options: [], format: nil),
+              let pl = any as? [String: Any] else { return nil }
+
+        var iconName: String?
+        if let icons = pl["CFBundleIcons"] as? [String: Any],
+           let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],
+           let files = primary["CFBundleIconFiles"] as? [String],
+           let last = files.last {
+            iconName = last
+        }
+        if iconName == nil, let files = pl["CFBundleIconFiles"] as? [String] {
+            iconName = files.last
+        }
+        if iconName == nil,
+           let icons = pl["CFBundleIcons"] as? [String: Any],
+           let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],
+           let name = primary["CFBundleIconName"] as? String {
+            iconName = name
+        }
+
+        let contents = (try? FileManager.default.contentsOfDirectory(at: app, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        let pngs = contents.filter { $0.pathExtension.lowercased() == "png" }
+        if let iconName {
+            if let hit = pngs.first(where: { url in
+                let base = url.deletingPathExtension().lastPathComponent
+                let clean = base.replacingOccurrences(of: "@2x", with: "").replacingOccurrences(of: "@3x", with: "")
+                return clean == iconName || base == iconName
+            }) { return hit }
+        }
+        // 兜底：常见的 AppIcon 命名
+        if let hit = pngs.first(where: { $0.lastPathComponent.hasPrefix("AppIcon60x60") || $0.lastPathComponent.hasPrefix("AppIcon76x76") }) {
+            return hit
+        }
+        return pngs.first
+    }
+
+    /// 把图标复制到指定目录，返回新路径
+    static func exportIcon(app: URL, destDir: URL, key: Int) -> String? {
+        guard let src = iconSourceURL(app: app) else { return nil }
+        let dir = destDir.appendingPathComponent("icons", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dst = dir.appendingPathComponent("\(key).png")
+        try? FileManager.default.removeItem(at: dst)
+        guard (try? FileManager.default.copyItem(at: src, to: dst)) != nil else { return nil }
+        return dst.path
+    }
+
+    static func safeName(_ s: String) -> String {
+        let bad = CharacterSet(charactersIn: "/\\:*?\"<>| ")
+        return s.components(separatedBy: bad).joined(separator: "_")
+    }
+
+    /// 只修改模式：把 Info.plist、图标、目录清理一次性做完，不签名
+    static func applyEdits(_ app: URL, options: SignOptions, bundleId: String) throws {
+        let fm = FileManager.default
+        let url = app.appendingPathComponent("Info.plist")
+        guard let data = try? Data(contentsOf: url),
+              var pl = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
+            throw LocalSignError.signFailed("读不到 Info.plist")
+        }
+
+        let name = options.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty {
+            pl["CFBundleDisplayName"] = name
+            pl["CFBundleName"] = name
+        }
+        if !bundleId.isEmpty {
+            pl["CFBundleIdentifier"] = bundleId
+        }
+        let ver = options.version.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !ver.isEmpty {
+            pl["CFBundleShortVersionString"] = ver
+            pl["CFBundleVersion"] = ver
+        }
+        let minOS = options.minOS.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !minOS.isEmpty {
+            pl["MinimumOSVersion"] = minOS
+        }
+        if options.enableDocs {
+            pl["UIFileSharingEnabled"] = true
+            pl["LSSupportsOpeningDocumentsInPlace"] = true
+        }
+        if options.removeURLTypes {
+            pl.removeValue(forKey: "CFBundleURLTypes")
+        }
+        if options.ipadFullScreen {
+            pl["UIRequiresFullScreen"] = true
+        }
+        if options.removeUISupported {
+            pl.removeValue(forKey: "UISupportedDevices")
+        }
+        if options.fixWhiteIcon {
+            Self.fixWhiteIcon(app, pl: &pl)
+        }
+        let out = try PropertyListSerialization.data(fromPropertyList: pl, format: .xml, options: 0)
+        try out.write(to: url)
+
+        if !options.iconPath.isEmpty {
+            Self.replaceIcon(app, png: options.iconPath, plist: pl)
+        }
+        if options.removeProvision {
+            try? fm.removeItem(at: app.appendingPathComponent("embedded.mobileprovision"))
+        }
+        if options.removePlugins {
+            try? fm.removeItem(at: app.appendingPathComponent("PlugIns"))
+        }
+        if options.removeWatch {
+            try? fm.removeItem(at: app.appendingPathComponent("Watch"))
+        }
+        if options.removeFrameworks {
+            try? fm.removeItem(at: app.appendingPathComponent("Frameworks"))
+        }
+        if options.cleanJailbreak {
+            Self.cleanJailbreakArtifacts(app)
+        }
+        // 原生列表里逐项标记移除的插件
+        for rel in options.removedNativePlugins {
+            let safe = rel.replacingOccurrences(of: "..", with: "")
+            guard !safe.isEmpty else { continue }
+            try? fm.removeItem(at: app.appendingPathComponent(safe))
+        }
+    }
+
+    /// 白图标修复：用包里最大的 png 补齐 AppIcon 的标准文件名，并修正 Info.plist 声明
+    static func fixWhiteIcon(_ app: URL, pl: inout [String: Any]) {
+        let fm = FileManager.default
+        let files = (try? fm.contentsOfDirectory(at: app, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles])) ?? []
+        let pngs = files.filter { $0.pathExtension.lowercased() == "png" }
+        let largest = pngs.max { a, b in
+            let sa = (try? a.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            let sb = (try? b.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            return sa < sb
+        }
+        let targets = ["AppIcon60x60@2x.png", "AppIcon60x60@3x.png", "AppIcon76x76@2x~ipad.png"]
+        if let largest {
+            for name in targets {
+                let dst = app.appendingPathComponent(name)
+                if !fm.fileExists(atPath: dst.path) {
+                    try? fm.copyItem(at: largest, to: dst)
+                }
+            }
+        }
+        pl["CFBundleIconFiles"] = ["AppIcon60x60"]
+        var primary: [String: Any] = ["CFBundleIconFiles": ["AppIcon60x60"]]
+        if let old = pl["CFBundleIcons"] as? [String: Any],
+           let oldPrimary = old["CFBundlePrimaryIcon"] as? [String: Any] {
+            primary.merge(oldPrimary) { _, new in new }
+        }
+        pl["CFBundleIcons"] = ["CFBundlePrimaryIcon": primary]
+        pl["CFBundleIcons~ipad"] = ["CFBundlePrimaryIcon": ["CFBundleIconFiles": ["AppIcon60x60", "AppIcon76x76"]]]
+    }
+
+    /// 清理已知越狱相关文件；不重写 Mach-O 的 Load Command，避免破坏签名
+    static func cleanJailbreakArtifacts(_ app: URL) {
+        let fm = FileManager.default
+        let names: Set<String> = [
+            "cydiasubstrate.dylib", "cydiasubstrate.framework", "libsubstrate.dylib",
+            "substrateloader.dylib", "mobilesubstrate.dylib", "ellekit.dylib",
+            "ellekit.framework", "libhooker.dylib", "libhooker.framework",
+            "tweakinject.dylib", "libjailbreak.dylib", "libroot.dylib", "libhookerx.dylib"
+        ]
+        let dirs = [app, app.appendingPathComponent("Frameworks"), app.appendingPathComponent("PlugIns")]
+        for dir in dirs {
+            let list = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [])) ?? []
+            for u in list {
+                let key = u.lastPathComponent.lowercased()
+                if names.contains(key) || names.contains(key.replacingOccurrences(of: ".framework", with: "")) {
+                    try? fm.removeItem(at: u)
+                }
+            }
+        }
+    }
+
+    /// 用一张 png 覆盖包里现有的所有 AppIcon 尺寸文件
+    static func replaceIcon(_ app: URL, png path: String, plist: [String: Any]) {
+        guard let img = UIImage(contentsOfFile: path) else { return }
+        let fm = FileManager.default
+        var bases: Set<String> = ["AppIcon60x60", "AppIcon76x76"]
+        if let icons = plist["CFBundleIcons"] as? [String: Any],
+           let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],
+           let files = primary["CFBundleIconFiles"] as? [String] {
+            bases.formUnion(files)
+        }
+        let list = (try? fm.contentsOfDirectory(at: app, includingPropertiesForKeys: nil, options: [])) ?? []
+        var wrote = false
+        for u in list where u.pathExtension.lowercased() == "png" {
+            let stem = u.deletingPathExtension().lastPathComponent
+            if bases.contains(where: { stem.hasPrefix($0) }), let d = img.pngData() {
+                try? d.write(to: u)
+                wrote = true
+            }
+        }
+        if !wrote, let d = img.pngData() {
+            try? d.write(to: app.appendingPathComponent("AppIcon60x60@2x.png"))
+        }
+    }
+
+    /// 把 dylib / framework 放进 App 目录，并注入到主二进制
+    static func placePlugins(_ app: URL, options: SignOptions) throws {
+        let fm = FileManager.default
+        guard let exe = Self.mainExecutable(app) else { throw LocalSignError.unzip }
+        let destFolder: URL
+        if options.injectDir == .frameworks {
+            destFolder = app.appendingPathComponent("Frameworks", isDirectory: true)
+            try? fm.createDirectory(at: destFolder, withIntermediateDirectories: true)
+        } else {
+            destFolder = app
+        }
+
+        // 注入前预检：架构不符 / 重复注入 / 不是 Mach-O 的直接拦下
+        let issues = InjectPrecheck.run(exe: exe, plugins: options.injectFiles, destIsFrameworks: options.injectDir == .frameworks)
+        let fatal = issues.filter { $0.fatal }
+        if !fatal.isEmpty {
+            throw LocalSignError.signFailed("注入预检未通过：" + fatal.map { $0.text }.joined(separator: "；"))
+        }
+
+        for path in options.injectFiles {
+            let src = URL(fileURLWithPath: path)
+            let name = src.lastPathComponent
+            if name.lowercased().hasSuffix(".framework") {
+                let dst = app.appendingPathComponent("Frameworks", isDirectory: true).appendingPathComponent(name)
+                try? fm.removeItem(at: dst)
+                try fm.copyItem(at: src, to: dst)
+                let binName = (name as NSString).deletingPathExtension
+                let install = options.frameworkInstallName(name, binary: binName)
+                if yxq_inject(exe.path, install, options.weakInject ? 1 : 0) != 0 {
+                    throw LocalSignError.signFailed("注入 \(name) 失败（可能不是有效的 Mach-O）")
+                }
+            } else {
+                let dst = destFolder.appendingPathComponent(name)
+                try? fm.removeItem(at: dst)
+                try fm.copyItem(at: src, to: dst)
+                let install = options.installName(name)
+                if yxq_inject(exe.path, install, options.weakInject ? 1 : 0) != 0 {
+                    throw LocalSignError.signFailed("注入 \(name) 失败（可能不是有效的 dylib）")
+                }
+            }
+        }
+    }
+
+    static func mainExecutable(_ app: URL) -> URL? {
+        guard let d = try? Data(contentsOf: app.appendingPathComponent("Info.plist")),
+              let any = try? PropertyListSerialization.propertyList(from: d, options: [], format: nil),
+              let pl = any as? [String: Any],
+              var exe = pl["CFBundleExecutable"] as? String else { return nil }
+        exe = exe.trimmingCharacters(in: .whitespacesAndNewlines)
+        let url = app.appendingPathComponent(exe)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    static func tail(_ text: String) -> String {
+        let lines = text.split(separator: "\n").map { String($0) }.filter { !$0.isEmpty }
+        let last = lines.suffix(4).joined(separator: " · ")
+        return last.isEmpty ? "未知错误（返回码非 0）" : String(last.prefix(400))
+    }
+
+    static func readInfo(_ app: URL) -> (bundleId: String, version: String, name: String) {
+        guard let d = try? Data(contentsOf: app.appendingPathComponent("Info.plist")),
+              let any = try? PropertyListSerialization.propertyList(from: d, options: [], format: nil),
+              let pl = any as? [String: Any] else {
+            return ("", "1.0", "")
+        }
+        let bid = pl["CFBundleIdentifier"] as? String ?? ""
+        let ver = pl["CFBundleShortVersionString"] as? String ?? "1.0"
+        let nm = (pl["CFBundleDisplayName"] as? String) ?? (pl["CFBundleName"] as? String) ?? ""
+        return (bid, ver, nm)
+    }
+}
+
+// MARK: - 本机安装（127.0.0.1 临时 HTTP 服务）
+
+final class LocalInstallServer {
+    static let shared = LocalInstallServer()
+
+    private var listener: NWListener?
+    private var ipaURL: URL?
+    private var manifest = Data()
+    private(set) var port: UInt16 = 0
+
+    func installLink(ipa: URL, bundleId: String, version: String, title: String) -> URL? {
+        ipaURL = ipa
+        guard let p = start() else { return nil }
+        port = p
+        manifest = Self.makeManifest(port: p, bundleId: bundleId, version: version, title: title)
+        return URL(string: "itms-services://?action=download-manifest&url=http://127.0.0.1:\(p)/app.plist")
+    }
+
+    func stop() {
+        listener?.cancel()
+        listener = nil
+    }
+
+    private func start() -> UInt16? {
+        stop()
+        for candidate in UInt16(8700)...UInt16(8790) {
+            guard let port = NWEndpoint.Port(rawValue: candidate), let l = try? NWListener(using: .tcp, on: port) else { continue }
+            var ready = false
+            l.stateUpdateHandler = { (st: NWListener.State) in
+                if case .ready = st { ready = true }
+            }
+            l.newConnectionHandler = { [weak self] conn in self?.handle(conn) }
+            l.start(queue: DispatchQueue.global(qos: .userInitiated))
+            let deadline = Date().addingTimeInterval(2)
+            while !ready && Date() < deadline { usleep(30_000) }
+            if ready {
+                listener = l
+                return candidate
+            }
+            l.cancel()
+        }
+        return nil
+    }
+
+    private static func makeManifest(port: UInt16, bundleId: String, version: String, title: String) -> Data {
+        let dict: [String: Any] = [
+            "items": [[
+                "assets": [["kind": "software-package",
+                            "url": "http://127.0.0.1:\(port)/app.ipa"]],
+                "metadata": ["bundle-identifier": bundleId,
+                             "bundle-version": version,
+                             "kind": "software",
+                             "title": title]
+            ]]
+        ]
+        return (try? PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)) ?? Data()
+    }
+
+    private func handle(_ conn: NWConnection) {
+        conn.start(queue: DispatchQueue.global(qos: .userInitiated))
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, _, _ in
+            guard let self, let data, let text = String(data: data, encoding: .utf8),
+                  let firstLine = text.split(separator: "\r\n").first else {
+                conn.cancel(); return
+            }
+            let parts = firstLine.split(separator: " ")
+            let path = parts.count > 1 ? String(parts[1]) : "/"
+
+            if path.contains("app.plist") {
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: \(self.manifest.count)\r\nConnection: close\r\n\r\n"
+                conn.send(content: Data(head.utf8), completion: .contentProcessed { _ in
+                    conn.send(content: self.manifest, completion: .contentProcessed { _ in conn.cancel() })
+                })
+            } else if path.contains("app.ipa"), let url = self.ipaURL {
+                self.sendFile(conn, url: url)
+            } else {
+                let body = Data("not found".utf8)
+                let head = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+                conn.send(content: Data(head.utf8), completion: .contentProcessed { _ in
+                    conn.send(content: body, completion: .contentProcessed { _ in conn.cancel() })
+                })
+            }
+        }
+    }
+
+    private func sendFile(_ conn: NWConnection, url: URL) {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? Int else { conn.cancel(); return }
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: \(size)\r\nConnection: close\r\n\r\n"
+        conn.send(content: Data(head.utf8), completion: .contentProcessed { _ in
+            guard let fh = try? FileHandle(forReadingFrom: url) else { conn.cancel(); return }
+            var pump: (() -> Void)!
+            pump = {
+                let chunk = (try? fh.read(upToCount: 262_144)) ?? nil
+                if let chunk, !chunk.isEmpty {
+                    conn.send(content: chunk, completion: .contentProcessed { err in
+                        if err != nil {
+                            try? fh.close()
+                            conn.cancel()
+                        } else {
+                            pump()
+                        }
+                    })
+                } else {
+                    try? fh.close()
+                    conn.send(content: Data(), contentContext: .finalMessage, isComplete: true,
+                              completion: .contentProcessed { _ in conn.cancel() })
+                }
+            }
+            pump()
+        })
+    }
+}
+
+// MARK: - 获取本机 UDID（本地临时描述文件 + 回传）
+
+final class UdidFetcher: ObservableObject {
+    static let shared = UdidFetcher()
+
+    @Published private(set) var udid: String = UserDefaults.standard.string(forKey: "yxq.udid") ?? ""
+    @Published private(set) var extras: String = UserDefaults.standard.string(forKey: "yxq.udid.info") ?? ""
+    /// 描述文件回传的机型标识（如 iPhone17,1）和序列号，设备本机读不到时用它们兜底
+    @Published private(set) var product: String = UserDefaults.standard.string(forKey: "yxq.udid.product") ?? ""
+    @Published private(set) var serial: String = UserDefaults.standard.string(forKey: "yxq.udid.serial") ?? ""
+    @Published private(set) var running = false
+
+    private var listener: NWListener?
+    private var port: UInt16 = 0
+    private var config = Data()
+    private var bgTask: UIBackgroundTaskIdentifier = .invalid
+    private var token = ""
+    private var installURL = ""
+    private var profileURL = ""
+    private var pollTask: Task<Void, Never>?
+
+    private init() {}
+
+    func save(_ value: String, info: String = "", product newProduct: String = "", serial newSerial: String = "") {
+        udid = value
+        UserDefaults.standard.set(value, forKey: "yxq.udid")
+        NotificationCenter.default.post(name: .yxqUdidUpdated, object: value)
+        if !newProduct.isEmpty {
+            product = newProduct
+            UserDefaults.standard.set(newProduct, forKey: "yxq.udid.product")
+        }
+        if !newSerial.isEmpty {
+            serial = newSerial
+            UserDefaults.standard.set(newSerial, forKey: "yxq.udid.serial")
+        }
+        let merged = [newProduct, newSerial].filter { !$0.isEmpty }.joined(separator: " · ")
+        if !merged.isEmpty {
+            extras = merged
+            UserDefaults.standard.set(merged, forKey: "yxq.udid.info")
+        } else if !info.isEmpty {
+            extras = info
+            UserDefaults.standard.set(info, forKey: "yxq.udid.info")
+        }
+    }
+
+    /// 起本地服务并返回 Safari 要打开的 mobileconfig 地址
+    /// 描述文件的回传地址指向本机 127.0.0.1，装完直接把 UDID 交给 App，不经过服务器
+    func start() -> URL? {
+        if let l = listener, running {
+            l.cancel()
+            listener = nil
+        }
+        for candidate in UInt16(8800)...UInt16(8890) {
+            guard let p = NWEndpoint.Port(rawValue: candidate),
+                  let l = try? NWListener(using: .tcp, on: p) else { continue }
+            var ready = false
+            l.stateUpdateHandler = { (st: NWListener.State) in
+                if case .ready = st { ready = true }
+            }
+            l.newConnectionHandler = { [weak self] conn in self?.handle(conn) }
+            l.start(queue: .main)
+            let deadline = Date().addingTimeInterval(2)
+            while !ready && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+            if ready {
+                listener = l
+                port = candidate
+                running = true
+                token = Self.makeToken()
+                // 关键：回传地址指向本机，装完描述文件系统直接把 UDID POST 到这里
+                installURL = "http://127.0.0.1:\(candidate)/udid"
+                profileURL = "/udid.mobileconfig"
+                config = Self.makeProfile(endpoint: installURL)
+                keepAlive()
+                return URL(string: "http://127.0.0.1:\(candidate)/")
+            }
+            l.cancel()
+        }
+        return nil
+    }
+
+    /// 优先走本机回传（不用登录、装完自动回 App），本地服务起不来再退回服务端中转
+    func beginFetch() -> URL? {
+        if let local = start() {
+            return local
+        }
+        return startRemote()
+    }
+
+    /// 服务端 HTTPS 安装页：和 udid.9-39.cn 一样，页面里点按钮才跳 .mobileconfig，避免直接落到回传页。
+    /// UDID 由 udid_post.php 回传，App 用同一 token 轮询 udid_get.php。
+    func startRemote() -> URL? {
+        stop()
+        guard let userToken = APIClient.shared.token, !userToken.isEmpty else { return nil }
+        token = Self.makeToken()
+        let base = AppEnv.apiBaseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        installURL = "\(base)/udid_post.php?token=\(token)&u=\(userToken)"
+        profileURL = "\(base)/udid/profile.mobileconfig?token=\(token)&u=\(userToken)"
+        running = true
+        startPolling()
+        keepAlive()
+        return URL(string: "\(base)/udid/install?token=\(token)&u=\(userToken)")
+    }
+
+    private static func makeToken() -> String {
+        let hex = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        return String(hex.prefix(24))
+    }
+
+    /// 手机在「设置」里装描述文件时 App 会被挂起，所以 UDID 由服务器中转，回来再轮询取
+    private func startPolling() {
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            // 描述文件安装可能要几分钟；不要因为本机已有旧 UDID 就提前退出。
+            for _ in 0..<600 {
+                if Task.isCancelled { return }
+                if await self?.refreshRemote() == true { return }
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+        }
+    }
+
+    @discardableResult
+    func refreshRemote() async -> Bool {
+        guard !token.isEmpty else { return false }
+        let base = AppEnv.apiBaseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(base)/udid_get.php?token=\(token)") else { return false }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 10
+        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
+              let obj = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+              let id = obj["udid"] as? String, !id.isEmpty else { return false }
+        let product = obj["product"] as? String ?? ""
+        let serial = obj["serial"] as? String ?? ""
+        let info = [product, obj["version"] as? String ?? "", serial]
+            .compactMap { $0 }.joined(separator: " · ")
+        await MainActor.run {
+            self.save(id, info: info, product: product, serial: serial)
+            UIPasteboard.general.string = id
+            self.endKeepAlive()
+            self.pollTask?.cancel()
+        }
+        return true
+    }
+
+    /// 跳去 Safari 后 App 会进后台，申请一段后台时间让本地服务继续收 UDID
+    private func keepAlive() {
+        endKeepAlive()
+        bgTask = UIApplication.shared.beginBackgroundTask(withName: "yxq-udid") { [weak self] in
+            self?.endKeepAlive()
+        }
+    }
+
+    private func endKeepAlive() {
+        guard bgTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(bgTask)
+        bgTask = .invalid
+    }
+
+    func stop() {
+        listener?.cancel()
+        listener = nil
+        running = false
+        endKeepAlive()
+    }
+
+    private static func makeProfile(endpoint: String) -> Data {
+        let uuid = UUID().uuidString
+        let xml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>PayloadContent</key>
+            <dict>
+                <key>URL</key>
+                <string>\(endpoint)</string>
+                <key>DeviceAttributes</key>
+                <array>
+                    <string>UDID</string>
+                    <string>PRODUCT</string>
+                    <string>VERSION</string>
+                    <string>SERIAL</string>
+                </array>
+            </dict>
+            <key>PayloadOrganization</key>
+            <string>艺祥签</string>
+            <key>PayloadDisplayName</key>
+            <string>查询设备UDID</string>
+            <key>PayloadDescription</key>
+            <string>本文件仅用来获取设备 UDID，安装完可随时删除。</string>
+            <key>PayloadVersion</key>
+            <integer>1</integer>
+            <key>PayloadUUID</key>
+            <string>\(uuid)</string>
+            <key>PayloadIdentifier</key>
+            <string>com.yxqsign.udid</string>
+            <key>PayloadType</key>
+            <string>Profile Service</string>
+        </dict>
+        </plist>
+        """
+        return Data(xml.utf8)
+    }
+
+    private func handle(_ conn: NWConnection) {
+        conn.start(queue: .main)
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, _, _ in
+            guard let self, let data else { conn.cancel(); return }
+            let text = String(data: data, encoding: .utf8) ?? ""
+            let firstLine = text.split(separator: "\r\n").first.map(String.init) ?? ""
+            if firstLine.hasPrefix("GET /udid.mobileconfig") {
+                var body = Data()
+                body.append(Data("HTTP/1.1 200 OK\r\nContent-Type: application/x-apple-aspen-config\r\nContent-Length: \(self.config.count)\r\nConnection: close\r\n\r\n".utf8))
+                body.append(self.config)
+                conn.send(content: body, completion: .contentProcessed { _ in conn.cancel() })
+                return
+            }
+            if firstLine.hasPrefix("GET ") {
+                let html = Self.landingHTML(installed: false, profileURL: self.profileURL)
+                self.sendHTML(conn, html: html)
+                return
+            }
+            if firstLine.hasPrefix("POST /udid") {
+                // 取出 plist body 解析 UDID
+                var shown = ""
+                var appURL = "yixiangqian://"
+                if let range = text.range(of: "<?xml") {
+                    let sub = String(text[range.lowerBound...])
+                    if let dict = try? PropertyListSerialization.propertyList(from: Data(sub.utf8), options: [], format: nil) as? [String: Any] {
+                        let id = dict["UDID"] as? String ?? ""
+                        let product = dict["PRODUCT"] as? String ?? ""
+                        let version = dict["VERSION"] as? String ?? ""
+                        let serial = dict["SERIAL"] as? String ?? ""
+                        let info = [product, version, serial].filter { !$0.isEmpty }.joined(separator: " · ")
+                        if !id.isEmpty {
+                            shown = id
+                            DispatchQueue.main.async {
+                                self.save(id, info: info, product: product, serial: serial)
+                                UIPasteboard.general.string = id
+                            }
+                            var comps = URLComponents()
+                            comps.scheme = "yixiangqian"
+                            comps.host = "udid"
+                            comps.queryItems = [
+                                URLQueryItem(name: "udid", value: id),
+                                URLQueryItem(name: "product", value: product),
+                                URLQueryItem(name: "version", value: version),
+                            ]
+                            appURL = comps.string ?? "yixiangqian://udid?udid=\(id)"
+                        }
+                    }
+                }
+                let html = Self.landingHTML(installed: true, profileURL: self.profileURL, udid: shown, appURL: appURL)
+                self.sendHTML(conn, html: html)
+                return
+            }
+            conn.cancel()
+        }
+    }
+
+    private func sendHTML(_ conn: NWConnection, html: String) {
+        var reply = Data()
+        reply.append(Data("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(html.utf8.count)\r\nConnection: close\r\n\r\n".utf8))
+        reply.append(Data(html.utf8))
+        conn.send(content: reply, completion: .contentProcessed { _ in conn.cancel() })
+    }
+
+    /// Safari 落地页：安装描述文件 + 装完自动跳回 App
+    static func landingHTML(installed: Bool, profileURL: String, udid: String = "", appURL: String = "yixiangqian://") -> String {
+        let title = installed ? "已获取 UDID，正在返回艺祥签" : "获取本机 UDID"
+        let tip = installed
+            ? "描述文件已装好，UDID 已交回 App。如果没自动跳回去，点下面绿色按钮。"
+            : "① 点「下载描述文件」，Safari 会提示「此网站正尝试下载一个描述文件」→ 点「允许」<br>② 去「设置 → 通用 → VPN与设备管理」点安装（要输一次锁屏密码）<br>③ 装完会自动跳回艺祥签，不用手动切"
+        let udidBox = udid.isEmpty ? "" : "<div class=\"mono\">\(udid)</div>"
+        let autoJs = (installed && !udid.isEmpty) ? """
+        <script>
+        (function () {
+          var target = \(jsString(appURL));
+          function go() { try { window.location.href = target; } catch (e) {} }
+          go();
+          setTimeout(go, 250);
+          setTimeout(go, 900);
+          setTimeout(go, 1800);
+        })();
+        </script>
+        """ : ""
+        return """
+        <!DOCTYPE html><html><head><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+        <title>\(title)</title>
+        <style>
+        :root{color-scheme:light dark}
+        body{margin:0;padding:44px 22px;font-family:-apple-system,"PingFang SC",sans-serif;
+             background:#f5f6f7;color:#111}
+        @media (prefers-color-scheme:dark){body{background:#0f1113;color:#f2f3f5}}
+        .card{max-width:420px;margin:0 auto;background:#fff;border-radius:20px;padding:22px;
+              box-shadow:0 10px 30px rgba(0,0,0,.08)}
+        @media (prefers-color-scheme:dark){.card{background:#191c1f;box-shadow:none}}
+        h1{font-size:19px;margin:0 0 10px}
+        p{font-size:14px;line-height:1.7;color:#666;margin:0 0 16px}
+        @media (prefers-color-scheme:dark){p{color:#9aa0a6}}
+        .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;
+              color:#111;background:#f1f3f5;border-radius:10px;padding:10px 12px;
+              word-break:break-all;margin:0 0 16px}
+        @media (prefers-color-scheme:dark){.mono{background:#0d0f11;color:#e6e8eb}}
+        a.btn{display:block;text-align:center;text-decoration:none;border-radius:14px;
+              padding:15px;font-size:16px;font-weight:600;margin:12px 0;color:#fff;background:#22c55e}
+        a.ghost{background:transparent;color:#22c55e;border:1.5px solid #22c55e}
+        .foot{font-size:12px;color:#999;text-align:center;margin-top:16px;line-height:1.7}
+        </style></head><body><div class="card">
+        <h1>\(title)</h1>
+        <p>\(tip)</p>
+        \(udidBox)
+        <a class="btn" href="\(profileURL)">下载描述文件</a>
+        <a class="btn ghost" href="\(appURL)">回到艺祥签</a>
+        <div class="foot">描述文件只用来读取本机 UDID，安装完可在「设置 → 通用 → VPN与设备管理」里随时删除。</div>
+        </div>\(autoJs)</body></html>
+        """
+    }
+
+    private static func jsString(_ s: String) -> String {
+        let data = (try? JSONSerialization.data(withJSONObject: [s], options: [])) ?? Data()
+        let text = String(data: data, encoding: .utf8) ?? "[\"yixiangqian://\"]"
+        return String(text.dropFirst().dropLast())
+    }
+}
+
+// MARK: - 导入证书弹窗
+
+struct BlacklistResult: Equatable {
+    let status: String      // none / channel / global
+    let count: Int
+    let reason: String
+    var blocked: Bool { status == "channel" || status == "global" }
+}
+
+/// 设备黑名单校验：POST /api/sign/blacklist-lookup {udid}
+final class BlacklistChecker {
+    static let shared = BlacklistChecker()
+    private init() {}
+
+    func check(udid: String) async -> BlacklistResult? {
+        let trimmed = udid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 8,
+              let url = URL(string: AppEnv.apiBaseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/api/sign/blacklist-lookup") else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 10
+        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["udid": trimmed])
+        guard let result = try? await URLSession.shared.data(for: req) else { return nil }
+        let (data, resp) = result
+        guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+              let raw = try? JSONSerialization.jsonObject(with: data),
+              let obj = raw as? [String: Any],
+              let status = obj["status"] as? String else { return nil }
+        return BlacklistResult(
+            status: status,
+            count: obj["channel_count"] as? Int ?? 0,
+            reason: obj["reason"] as? String ?? "")
+    }
+}
+
+extension Notification.Name {
+    static let yxqUdidUpdated = Notification.Name("yxq.udid.updated")
+}
+
+struct ImportCertSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var state: AppState
+
+    @State private var p12: URL?
+    @State private var prov: URL?
+    @State private var p12Label = "未选择"
+    @State private var provLabel = "未选择"
+    @State private var password = ""
+    @State private var busy = false
+
+    var body: some View {
+        AppNavigation {
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("签名全程在本机完成：p12 私钥和描述文件只存在这台设备的沙盒里，不经过服务器。")
+                        .font(.system(size: 12))
+                        .foregroundColor(Brand.textMuted)
+                        .lineSpacing(3)
+
+                    SectionCard(title: "证书文件") {
+                        VStack(spacing: 12) {
+                            Button { pick(isProfile: false) } label: {
+                                fileRow(title: "p12 证书", value: p12Label, icon: "key.fill")
+                            }
+                            .buttonStyle(.plain)
+                            Divider().overlay(Brand.stroke)
+                            Button { pick(isProfile: true) } label: {
+                                fileRow(title: "描述文件", value: provLabel, icon: "doc.badge.gearshape")
+                            }
+                            .buttonStyle(.plain)
+                            Divider().overlay(Brand.stroke)
+                            HStack {
+                                Text("p12 密码").font(.system(size: 13)).foregroundColor(Brand.textSecond)
+                                Spacer()
+                                SecureField("证书密码", text: $password)
+                                    .multilineTextAlignment(.trailing)
+                                    .font(.system(size: 13, design: .monospaced))
+                                    .foregroundColor(Brand.textPrimary)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                            }
+                        }
+                    }
+
+                    PrimaryButton(title: busy ? "导入中…" : "导入到本机",
+                                  systemImage: "square.and.arrow.down.fill",
+                                  enabled: p12 != nil && !busy,
+                                  loading: busy) {
+                        doImport()
+                    }
+
+                    Text("提示：企业证书不带设备白名单可直接装；个人/免费证书需要把本机 UDID 加进描述文件，否则安装会失败。")
+                        .font(.system(size: 11))
+                        .foregroundColor(Brand.textMuted)
+                        .lineSpacing(3)
+                }
+                .padding(18)
+            }
+            .background(Brand.bgGradient.ignoresSafeArea())
+            .navigationTitle("导入证书")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { dismiss() }.foregroundColor(Brand.cyan)
+                }
+            }
+
+        }
+        .yxqDetents(medium: true, large: true)
+    }
+
+    private func fileRow(title: String, value: String, icon: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon).foregroundColor(Brand.cyan).frame(width: 22)
+            Text(title).font(.system(size: 13)).foregroundColor(Brand.textPrimary)
+            Spacer()
+            Text(value).font(.system(size: 11.5)).foregroundColor(Brand.textMuted).lineLimit(1)
+            Image(systemName: "chevron.right").font(.system(size: 11)).foregroundColor(Brand.textMuted)
+        }
+        .contentShape(Rectangle())
+    }
+
+    /// 打开系统「文件」，选完先落沙盒
+    private func pick(isProfile: Bool) {
+        FilePickerCoordinator.present([.item]) { url in
+            guard let url else { return }
+            do {
+                let staged = try FileInbox.stage(url)
+                if isProfile {
+                    prov = staged
+                    provLabel = url.lastPathComponent
+                } else {
+                    p12 = staged
+                    p12Label = url.lastPathComponent
+                }
+            } catch {
+                state.showToast(.init(text: "读取文件失败：\(error.localizedDescription)", isError: true))
+            }
+        }
+    }
+
+    private func doImport() {
+        guard let p12 else { return }
+        guard p12.pathExtension.lowercased() == "p12" else {
+            state.showToast(.init(text: "证书请选择 .p12 文件", isError: true))
+            return
+        }
+        if password.isEmpty {
+            state.showToast(.init(text: "请填写 p12 密码（导出时设置的那个）", isError: true))
+            return
+        }
+        busy = true
+        Task {
+            do {
+                let cert = try LocalCertStore.shared.importCert(p12: p12, prov: prov, password: password)
+                state.showToast(.init(text: "已导入：\(cert.name)", isError: false))
+                dismiss()
+            } catch {
+                state.showToast(.init(text: error.localizedDescription, isError: true))
+            }
+            busy = false
+        }
+    }
+}
+
+
+
+
+
+// MARK: - 插件解包（zip / deb）与注入预检
+
+/// 把 .zip / .deb 解开，挑出可以注入的 .dylib 和 .framework
+enum PluginUnpack {
+    static func unpack(_ src: URL, into root: URL) throws -> [URL] {
+        let ext = src.pathExtension.lowercased()
+        let work = root.appendingPathComponent("unpack-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+
+        switch ext {
+        case "zip":
+            guard yxq_unzip(src.path, work.path) == 0 else {
+                throw LocalSignError.signFailed("zip 解压失败，文件可能损坏")
+            }
+        case "deb":
+            do {
+                try unpackDeb(src, into: work)
+            } catch {
+                // 本机只认 gz/未压缩；xz、zst 这些交给服务器解，临时文件响应后即删
+                let remoteZip = try PluginRemote.unpack(src)
+                let remoteDir = work.appendingPathComponent("remote", isDirectory: true)
+                try FileManager.default.createDirectory(at: remoteDir, withIntermediateDirectories: true)
+                guard yxq_unzip(remoteZip.path, remoteDir.path) == 0 else {
+                    throw LocalSignError.signFailed("服务器解包结果打不开")
+                }
+                let remoteFound = collect(remoteDir)
+                if !remoteFound.isEmpty { return remoteFound }
+                throw error
+            }
+        default:
+            throw LocalSignError.signFailed("只支持 .dylib / .framework / .zip / .deb")
+        }
+
+        let found = collect(work)
+        guard !found.isEmpty else {
+            throw LocalSignError.signFailed("包里没有找到 .dylib 或 .framework")
+        }
+        return found
+    }
+
+    /// 递归收集 dylib / framework（framework 整包收，不再往里钻）
+    private static func collect(_ root: URL) -> [URL] {
+        let fm = FileManager.default
+        guard let walker = fm.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else { return [] }
+        var out: [URL] = []
+        var seen = Set<String>()
+        for case let u as URL in walker {
+            let name = u.lastPathComponent
+            let low = name.lowercased()
+            if u.pathExtension.lowercased() == "framework" {
+                if seen.insert(name).inserted { out.append(u) }
+                walker.skipDescendants()
+                continue
+            }
+            if u.pathExtension.lowercased() == "dylib", seen.insert(name).inserted {
+                out.append(u)
+                continue
+            }
+            _ = low
+        }
+        return out
+    }
+
+    /// deb = ar 归档：找出 data.tar(.gz)，解出 tar，再走 tar 解包
+    private static func unpackDeb(_ src: URL, into work: URL) throws {
+        let data = try Data(contentsOf: src, options: .mappedIfSafe)
+        guard data.count > 68, data.prefix(8) == Data("!<arch>\n".utf8) else {
+            throw LocalSignError.signFailed("不是有效的 deb（ar 头不对）")
+        }
+        var offset = 8
+        var memberName = ""
+        var memberRange: Range<Int>?
+        while offset + 60 <= data.count {
+            let header = data.subdata(in: offset..<(offset + 60))
+            let name = String(decoding: header.subdata(in: 0..<16).prefix { $0 != 0 && $0 != 0x20 }, as: UTF8.self)
+            guard let size = Int(String(decoding: header.subdata(in: 48..<58), as: UTF8.self).trimmingCharacters(in: .whitespaces)) else { break }
+            let body = offset + 60
+            guard body + size <= data.count else { break }
+            if name.hasPrefix("data.tar") {
+                memberName = name
+                memberRange = body..<(body + size)
+                break
+            }
+            offset = body + size + (size % 2)
+        }
+        guard let range = memberRange else {
+            throw LocalSignError.signFailed("deb 里没有 data.tar（可能不是软件包）")
+        }
+        let blob = data.subdata(in: range)
+        let tarURL = work.appendingPathComponent("data.tar")
+
+        if memberName.hasSuffix(".gz") {
+            let gz = work.appendingPathComponent("data.tar.gz")
+            try blob.write(to: gz)
+            guard let plain = Gzip.inflate(blob) else {
+                throw LocalSignError.signFailed("deb 的 data.tar.gz 解压失败")
+            }
+            try plain.write(to: tarURL)
+        } else if memberName.hasSuffix(".tar") {
+            try blob.write(to: tarURL)
+        } else {
+            let kind = memberName.replacingOccurrences(of: "data.tar.", with: "")
+            throw LocalSignError.signFailed("这个 deb 用 \(kind) 压缩，本机解不了：请改用 zip 版，或让作者提供 gz 版本")
+        }
+
+        try untar(tarURL, into: work.appendingPathComponent("payload", isDirectory: true))
+        try? FileManager.default.removeItem(at: tarURL)
+    }
+
+    /// 极简 tar 解包：只处理普通文件和目录，支持 GNU 长文件名（L）
+    private static func untar(_ tar: URL, into root: URL) throws {
+        let data = try Data(contentsOf: tar, options: .mappedIfSafe)
+        let fm = FileManager.default
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        var offset = 0
+        var pendingLongName: String?
+
+        func field(_ head: Data, _ start: Int, _ len: Int) -> String {
+            let sub = head.subdata(in: start..<(start + len))
+            return String(decoding: sub.prefix { $0 != 0 }, as: UTF8.self)
+        }
+
+        while offset + 512 <= data.count {
+            let head = data.subdata(in: offset..<(offset + 512))
+            if head.allSatisfy({ $0 == 0 }) { break }
+            var name = field(head, 0, 100)
+            if let long = pendingLongName { name = long; pendingLongName = nil }
+            let prefix = field(head, 345, 155)
+            if !prefix.isEmpty { name = prefix + "/" + name }
+            guard let size = Int(field(head, 124, 12).trimmingCharacters(in: .whitespaces), radix: 8) else { break }
+            let type = head[head.startIndex + 156]
+            let bodyStart = offset + 512
+            guard bodyStart + size <= data.count else { break }
+            let body = data.subdata(in: bodyStart..<(bodyStart + size))
+
+            let clean = name.hasPrefix("/") ? String(name.dropFirst()) : name
+            if !clean.isEmpty, !clean.contains("..") {
+                let dest = root.appendingPathComponent(clean)
+                switch type {
+                case 0x4C: // 'L' GNU 长文件名
+                    pendingLongName = String(decoding: body.prefix { $0 != 0 }, as: UTF8.self)
+                case 0x35: // '5' 目录
+                    try? fm.createDirectory(at: dest, withIntermediateDirectories: true)
+                case 0x30, 0x00: // '0' / 普通文件
+                    try? fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try? body.write(to: dest)
+                default:
+                    break
+                }
+            }
+            offset = bodyStart + ((size + 511) / 512) * 512
+        }
+    }
+}
+
+/// 注入前预检：架构、重复注入、依赖缺失
+enum InjectPrecheck {
+    struct Issue {
+        let text: String
+        let fatal: Bool
+    }
+
+    static func run(exe: URL, plugins: [String], destIsFrameworks: Bool) -> [Issue] {
+        var issues: [Issue] = []
+        let exeArchs = archs(of: exe)
+        let exeDeps = MachOInspector.inspect(exe).dependencies
+        var names = Set<String>()
+        var available = Set<String>()
+
+        for path in plugins {
+            let url = URL(fileURLWithPath: path)
+            let binary = MachOInspector.pluginBinary(url)
+            let info = MachOInspector.inspect(binary)
+            let name = url.lastPathComponent
+            if info.isReadable { available.insert(name.lowercased()) } else {
+                issues.append(.init(text: "\(name) 不是有效的 Mach-O，注入后会启动失败", fatal: true))
+                continue
+            }
+            if !exeArchs.isEmpty, !info.architectures.isEmpty {
+                let missing = info.architectures.filter { !exeArchs.contains($0) }
+                if missing.count == info.architectures.count {
+                    issues.append(.init(text: "\(name) 架构（\(info.architectures.joined(separator: "/"))）和目标 App（\(exeArchs.joined(separator: "/"))）不一致", fatal: true))
+                }
+            }
+            if !names.insert(name.lowercased()).inserted {
+                issues.append(.init(text: "\(name) 选了两次，只会注入一次", fatal: false))
+            }
+            let installed = info.installName.isEmpty ? name : (info.installName as NSString).lastPathComponent
+            if exeDeps.contains(where: { ($0 as NSString).lastPathComponent == installed }) {
+                issues.append(.init(text: "目标 App 里已经有 \(installed)，会重复加载", fatal: true))
+            }
+        }
+
+        for path in plugins {
+            let url = URL(fileURLWithPath: path)
+            let info = MachOInspector.inspect(MachOInspector.pluginBinary(url))
+            for dep in info.dependencies {
+                let low = dep.lowercased()
+                let isRelative = low.hasPrefix("@rpath/") || low.hasPrefix("@loader_path/") || low.hasPrefix("@executable_path/")
+                guard isRelative else { continue }
+                let base = (dep as NSString).lastPathComponent
+                if available.contains(base.lowercased()) { continue }
+                if low.contains("libswift") || low.contains("substrate") || low.contains("ellekit") || low.contains("hooker") { continue }
+                issues.append(.init(text: "\(url.lastPathComponent) 依赖 \(base)，包里没找到，可能需要先加注入运行库", fatal: false))
+            }
+            _ = destIsFrameworks
+        }
+        return issues
+    }
+
+    /// 读 fat / thin 头，列出架构名
+    static func archs(of url: URL) -> [String] {
+        guard let h = try? FileHandle(forReadingFrom: url) else { return [] }
+        defer { try? h.close() }
+        guard let head = try? h.read(upToCount: 4096), head.count >= 8 else { return [] }
+        func be32(_ o: Int) -> UInt32 {
+            guard o + 4 <= head.count else { return 0 }
+            let b = [UInt8](head)
+            return (UInt32(b[o]) << 24) | (UInt32(b[o + 1]) << 16) | (UInt32(b[o + 2]) << 8) | UInt32(b[o + 3])
+        }
+        func le32(_ o: Int) -> UInt32 {
+            guard o + 4 <= head.count else { return 0 }
+            let b = [UInt8](head)
+            return UInt32(b[o]) | (UInt32(b[o + 1]) << 8) | (UInt32(b[o + 2]) << 16) | (UInt32(b[o + 3]) << 24)
+        }
+        func name(_ cpu: UInt32) -> String {
+            switch cpu {
+            case 0x0100000c: return "arm64"
+            case 0x01000007: return "x86_64"
+            case 12: return "arm"
+            default: return "cpu-\(cpu)"
+            }
+        }
+        let magic = le32(0)
+        if be32(0) == 0xcafebabe || be32(0) == 0xcafebabf {
+            let is64 = be32(0) == 0xcafebabf
+            let count = Int(be32(4))
+            let entry = is64 ? 32 : 20
+            var out: [String] = []
+            for i in 0..<max(0, min(count, 16)) {
+                out.append(name(be32(8 + i * entry)))
+            }
+            return out
+        }
+        if magic == 0xfeedfacf || magic == 0xfeedface {
+            return [name(le32(4))]
+        }
+        return []
+    }
+}
+
+
+// MARK: - 服务端解包 / 运行库下载
+
+enum PluginRemote {
+    /// 把 deb / zip 丢给服务器解包，拿回只含 dylib/framework 的 zip
+    static func unpack(_ src: URL) throws -> URL {
+        let boundary = "----YXQUnpack\(UUID().uuidString)"
+        var body = Data()
+        func add(_ s: String) { body.append(Data(s.utf8)) }
+        add("--\(boundary)\r\n")
+        add("Content-Disposition: form-data; name=\"file\"; filename=\"\(src.lastPathComponent)\"\r\n")
+        add("Content-Type: application/octet-stream\r\n\r\n")
+        body.append(try Data(contentsOf: src))
+        add("\r\n--\(boundary)--\r\n")
+
+        guard let url = URL(string: "/api/v1/plugins/unpack", relativeTo: AppEnv.apiBaseURL) else {
+            throw LocalSignError.signFailed("服务器地址异常")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 180
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        req.httpBody = body
+
+        let sem = DispatchSemaphore(value: 0)
+        var payload: Data?
+        var failure: String?
+        URLSession.shared.dataTask(with: req) { data, resp, err in
+            defer { sem.signal() }
+            if let err {
+                failure = "上传失败：\(err.localizedDescription)"
+                return
+            }
+            guard let data, let http = resp as? HTTPURLResponse else {
+                failure = "服务器没有响应"
+                return
+            }
+            guard http.statusCode == 200, data.starts(with: Data("PK".utf8)) else {
+                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let msg = obj["msg"] as? String {
+                    failure = msg
+                } else {
+                    failure = "服务器解包失败（\(http.statusCode)）"
+                }
+                return
+            }
+            payload = data
+        }.resume()
+        sem.wait()
+
+        if let failure { throw LocalSignError.signFailed(failure) }
+        guard let payload else { throw LocalSignError.signFailed("服务器没有返回文件") }
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent("remote-\(UUID().uuidString).zip")
+        try payload.write(to: out)
+        return out
+    }
+
+    /// 下载内置注入运行库（ElleKit）
+    static func runtime(_ name: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("yxq-runtime", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = name == "injector" ? "libinjector.dylib" : "libellekit.dylib"
+        let dst = dir.appendingPathComponent(file)
+        if let size = (try? FileManager.default.attributesOfItem(atPath: dst.path))?[.size] as? Int, size > 10_000 {
+            return dst
+        }
+        guard var comps = URLComponents(url: AppEnv.apiBaseURL.appendingPathComponent("/api/v1/plugins/runtime"), resolvingAgainstBaseURL: false) else {
+            throw LocalSignError.signFailed("服务器地址异常")
+        }
+        comps.queryItems = [URLQueryItem(name: "name", value: name)]
+        guard let url = comps.url else { throw LocalSignError.signFailed("服务器地址异常") }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 120
+
+        let sem = DispatchSemaphore(value: 0)
+        var payload: Data?
+        var failure: String?
+        URLSession.shared.dataTask(with: req) { data, resp, err in
+            defer { sem.signal() }
+            if let err {
+                failure = "下载失败：\(err.localizedDescription)"
+                return
+            }
+            guard let data, let http = resp as? HTTPURLResponse, http.statusCode == 200, data.count > 10_000 else {
+                failure = "运行库下载失败"
+                return
+            }
+            payload = data
+        }.resume()
+        sem.wait()
+
+        if let failure { throw LocalSignError.signFailed(failure) }
+        guard let payload else { throw LocalSignError.signFailed("运行库下载失败") }
+        try payload.write(to: dst)
+        return dst
+    }
+}
+
+/// gzip 解压（deb 里的 data.tar.gz），用系统 Compression 解码 deflate 段
+enum Gzip {
+    static func inflate(_ data: Data) -> Data? {
+        let bytes = [UInt8](data)
+        guard bytes.count > 18, bytes[0] == 0x1f, bytes[1] == 0x8b, bytes[2] == 8 else { return nil }
+        let flags = bytes[3]
+        var p = 10
+        if flags & 0x04 != 0 {
+            guard p + 2 <= bytes.count else { return nil }
+            p += 2 + (Int(bytes[p]) | (Int(bytes[p + 1]) << 8))
+        }
+        if flags & 0x08 != 0 { while p < bytes.count, bytes[p] != 0 { p += 1 }; p += 1 }
+        if flags & 0x10 != 0 { while p < bytes.count, bytes[p] != 0 { p += 1 }; p += 1 }
+        if flags & 0x02 != 0 { p += 2 }
+        guard p < bytes.count - 8 else { return nil }
+        let isize = Int(UInt32(bytes[bytes.count - 4])
+                        | (UInt32(bytes[bytes.count - 3]) << 8)
+                        | (UInt32(bytes[bytes.count - 2]) << 16)
+                        | (UInt32(bytes[bytes.count - 1]) << 24))
+        guard isize > 0 else { return nil }
+        let body = Data(bytes[p..<(bytes.count - 8)])
+        var dst = [UInt8](repeating: 0, count: isize)
+        var written = 0
+        dst.withUnsafeMutableBufferPointer { out in
+            body.withUnsafeBytes { src in
+                guard let o = out.baseAddress, let s = src.bindMemory(to: UInt8.self).baseAddress else { return }
+                written = compression_decode_buffer(o, isize, s, body.count, nil, COMPRESSION_ZLIB)
+            }
+        }
+        guard written > 0 else { return nil }
+        return Data(dst[0..<written])
+    }
+}
