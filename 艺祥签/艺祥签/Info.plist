@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.2.21</string>
+	<string>1.2.22</string>
 	<key>CFBundleVersion</key>
-	<string>58</string>
+	<string>59</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>MinimumOSVersion</key>
@@ -59,6 +59,8 @@
 	<true/>
 	<key>NSCameraUsageDescription</key>
 	<string>扫描激活码二维码时使用相机</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>定位工具里按「我的位置」时，读取一次当前位置用于选点和收藏</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>从相册选择启动画面时读取你挑选的图片</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
