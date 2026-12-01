@@ -97,6 +97,7 @@ struct FilesView: View {
             }
             .background(Brand.bgGradient.ignoresSafeArea())
             .navigationBarHidden(true)
+            .task { await PendingAppStore.shared.refreshSizesFromDisk() }
             .sheet(isPresented: $showCertImport) {
                 ImportCertSheet().environmentObject(state)
             }

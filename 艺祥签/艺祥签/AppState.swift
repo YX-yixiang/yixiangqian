@@ -1395,7 +1395,8 @@ final class PendingAppStore: ObservableObject {
         let finalIcon = icon.isEmpty ? (info.iconPath ?? "") : icon
         let attrs = try? fm.attributesOfItem(atPath: dest.path)
         let actualSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
-        let finalSize = size > 0 ? size : actualSize
+        // 磁盘上的真实大小优先：软件源给的 size 可能为 0 或不准
+        let finalSize = actualSize > 0 ? actualSize : size
         let app = PendingApp(id: UUID().uuidString, name: finalName, bundleId: finalBid,
                              version: finalVer, size: finalSize, icon: finalIcon,
                              fileName: fileName, addedAt: nowText(), origin: origin,
@@ -1420,6 +1421,39 @@ final class PendingAppStore: ObservableObject {
         try? FileManager.default.removeItem(at: url(for: app))
         items.removeAll { $0.id == app.id }
         persist()
+    }
+
+    /// 用磁盘上的真实文件校正大小（软件源给的 size 可能是 0 / 不准），顺手补缺失的包信息。
+    /// 很轻：只读文件属性；只有缺名称/包名/图标时才去解 Info.plist。
+    func refreshSizesFromDisk() async {
+        var changed = false
+        for app in items {
+            let fileURL = url(for: app)
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+                  let bytes = (attrs[.size] as? NSNumber)?.intValue, bytes > 1024 else { continue }
+            guard let idx = items.firstIndex(where: { $0.id == app.id }) else { continue }
+            if items[idx].size != bytes {
+                items[idx].size = bytes
+                changed = true
+            }
+            let needInfo = items[idx].bundleId.isEmpty
+                || items[idx].iconPath == nil
+                || items[idx].version.isEmpty || items[idx].version == "1.0"
+            if needInfo {
+                let info = await Task.detached(priority: .utility) { LocalSigner.inspectIPA(fileURL) }.value
+                if !info.name.isEmpty { items[idx].name = info.name }
+                if !info.bundleId.isEmpty { items[idx].bundleId = info.bundleId }
+                if !info.version.isEmpty { items[idx].version = info.version }
+                if let icon = info.iconPath {
+                    items[idx].iconPath = icon
+                    if items[idx].icon.isEmpty { items[idx].icon = icon }
+                }
+                if !info.exe.isEmpty { items[idx].exeName = info.exe }
+                if !info.minOS.isEmpty { items[idx].minOS = info.minOS }
+                changed = true
+            }
+        }
+        if changed { persist() }
     }
 
     /// 给旧版本导入、还没名称/图标的条目补一次元信息

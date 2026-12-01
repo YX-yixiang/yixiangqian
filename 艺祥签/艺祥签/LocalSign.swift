@@ -642,7 +642,7 @@ final class LocalSigner {
         try? fm.createDirectory(at: work, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: work) }
 
-        guard yxq_unzip(ipa.path, work.path) == 0 else {
+        guard yxq_unzip_meta(ipa.path, work.path) == 0 else {
             return (fallbackName, "", "1.0", "", "", nil)
         }
         let payload = work.appendingPathComponent("Payload")
@@ -687,12 +687,20 @@ final class LocalSigner {
 
         var iconPath: String?
         if let iconName {
-            let contents = (try? fm.contentsOfDirectory(at: app, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
-            let match = contents.first { url in
+            let contents = (try? fm.contentsOfDirectory(at: app, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles])) ?? []
+            let pngs = contents.filter { $0.pathExtension.lowercased() == "png" }
+            let match = pngs.first { url in
                 let base = url.deletingPathExtension().lastPathComponent
                 let clean = base.replacingOccurrences(of: "@2x", with: "").replacingOccurrences(of: "@3x", with: "")
-                return url.pathExtension.lowercased() == "png" && (clean == iconName || base == iconName)
-            }
+                return clean == iconName || base == iconName
+            } ?? pngs.filter { url in
+                let base = url.deletingPathExtension().lastPathComponent.lowercased()
+                return base.hasPrefix(iconName.lowercased())
+            }.max(by: { (a, b) in
+                let sa = (try? a.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                let sb = (try? b.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                return sa < sb
+            })
             if let match {
                 let dir = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
                     .appendingPathComponent("Pending/icons", isDirectory: true)

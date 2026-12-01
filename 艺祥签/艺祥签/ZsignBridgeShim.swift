@@ -59,6 +59,25 @@ func yxq_unzip_scan(_ zipPath: String, _ destDir: String, _ exeName: String) -> 
     yxq_unzip_impl(zipPath, destDir, scanOnly: true, exeName: exeName)
 }
 
+/// 只解出「读 App 信息」需要的那几个小文件：Info.plist + 根目录图标 png。
+/// 几百 MB 的包也能秒开，不再整包解压（整包解压会卡住主线程、读不出大小和信息）。
+@discardableResult
+func yxq_unzip_meta(_ zipPath: String, _ destDir: String) -> Int32 {
+    yxq_unzip_impl(zipPath, destDir, scanOnly: false, exeName: "", metaOnly: true)
+}
+
+private func shouldExtractForMeta(_ name: String) -> Bool {
+    let parts = name.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+    guard parts.count >= 3, parts[0] == "Payload", parts[1].lowercased().hasSuffix(".app") else { return false }
+    let rest = Array(parts.dropFirst(2))
+    guard rest.count == 1 else { return false }
+    let low = rest[0].lowercased()
+    if low == "info.plist" { return true }
+    if low == "itunesmetadata.plist" { return true }
+    if low.hasSuffix(".png") { return true }
+    return false
+}
+
 private func shouldExtractForScan(_ name: String, _ uncompSize: Int, exeName: String) -> Bool {
     let parts = name.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
     guard parts.count >= 3, parts[0] == "Payload", parts[1].lowercased().hasSuffix(".app") else { return false }
@@ -73,7 +92,7 @@ private func shouldExtractForScan(_ name: String, _ uncompSize: Int, exeName: St
     return false
 }
 
-private func yxq_unzip_impl(_ zipPath: String, _ destDir: String, scanOnly: Bool, exeName: String) -> Int32 {
+private func yxq_unzip_impl(_ zipPath: String, _ destDir: String, scanOnly: Bool, exeName: String, metaOnly: Bool = false) -> Int32 {
     let fm = FileManager.default
     let dest = URL(fileURLWithPath: destDir, isDirectory: true)
     do {
@@ -119,6 +138,10 @@ private func yxq_unzip_impl(_ zipPath: String, _ destDir: String, scanOnly: Bool
             guard let rawName = String(data: nameData, encoding: .utf8) else { pos += 46 + nameLen + extraLen + commentLen; continue }
             let name = rawName.replacingOccurrences(of: "\\", with: "/")
             guard !name.hasPrefix("/"), !name.contains("../") else { pos += 46 + nameLen + extraLen + commentLen; continue }
+            if metaOnly, !shouldExtractForMeta(name) {
+                pos += 46 + nameLen + extraLen + commentLen
+                continue
+            }
             if scanOnly, !shouldExtractForScan(name, uncompSize, exeName: exeName) {
                 pos += 46 + nameLen + extraLen + commentLen
                 continue
