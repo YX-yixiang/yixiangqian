@@ -115,23 +115,35 @@ jobs:
           retention-days: 14
 
       # 构建完成后直接把 IPA 推到网站服务器（服务器不再需要回拉 GitHub 大文件）
+      # 跨境上传偶尔很慢，这里放宽超时 + 低速自动重试；最终失败不判红，产物仍在 artifact 里
       - name: Push IPA to server
         if: ${{ !cancelled() }}
         env:
           INBOX_TOKEN: ${{ secrets.INBOX_TOKEN }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
           IPA="$(ls build/艺祥签-unsigned.ipa build/export/*.ipa 2>/dev/null | head -1 || true)"
           if [ -z "$IPA" ] || [ ! -f "$IPA" ]; then
             echo "没有可上传的 IPA，跳过"
             exit 0
           fi
           echo "上传 $IPA ($(wc -c < "$IPA") 字节)"
-          ARGS=(-sS -f --retry 3 --retry-delay 5 --max-time 300
+          ARGS=(-sS -f
+                --connect-timeout 30
+                --max-time 1200
+                --retry 2 --retry-delay 15 --retry-all-errors
+                --speed-limit 8192 --speed-time 90
                 -H "X-Token: ${INBOX_TOKEN}"
                 -F "ipa=@${IPA}")
           if [ -f note.txt ]; then
             ARGS+=(-F "note=<note.txt")
           fi
-          curl "${ARGS[@]}" https://sign.yixsc.cn/inbox.php
-          echo
+          START=$(date +%s)
+          if curl "${ARGS[@]}" https://sign.yixsc.cn/inbox.php; then
+            echo ""
+            echo "推送完成，耗时 $(( $(date +%s) - START ))s"
+          else
+            echo ""
+            echo "推送失败（跨境上传受限）。IPA 已保留在 artifact，下载后可用 inbox.php 手动补发。"
+            exit 0
+          fi
