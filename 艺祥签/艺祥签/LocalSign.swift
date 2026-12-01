@@ -634,6 +634,17 @@ final class LocalSigner {
         return (i.name, i.bundleId, i.version)
     }
 
+    /// 文件头是不是 ZIP（IPA 就是 zip）。用来识破「下载地址返回网页/JSON」的假包。
+    static func isIPAZip(_ url: URL) -> Bool {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return false }
+        let head = try? fh.read(upToCount: 4)
+        let bytes = (head ?? nil) ?? Data()
+        try? fh.close()
+        guard bytes.count >= 4 else { return false }
+        // PK\x03\x04 正常包，PK\x05\x06 / PK\x07\x08 空包或分卷
+        return bytes[bytes.startIndex] == 0x50 && bytes[bytes.startIndex + 1] == 0x4B
+    }
+
     /// 读 IPA 的真实名称 / bundleId / 版本 / 可执行文件 / 最低系统，并把图标抽到本地
     static func inspectIPA(_ ipa: URL) -> (name: String, bundleId: String, version: String, exe: String, minOS: String, iconPath: String?) {
         let fm = FileManager.default

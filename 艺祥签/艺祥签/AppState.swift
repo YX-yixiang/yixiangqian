@@ -1388,6 +1388,14 @@ final class PendingAppStore: ObservableObject {
             ])
         }
 
+        // 有些软件源的下载地址会返回网页 / JSON（或链接已失效），文件头不是 zip 就当失败处理，
+        // 免得存成一条 0MB、读不出任何信息的假应用。
+        if !LocalSigner.isIPAZip(dest) {
+            try? fm.removeItem(at: dest)
+            throw NSError(domain: "yxq", code: 3, userInfo: [
+                NSLocalizedDescriptionKey: "下载到的不是 IPA 文件：软件源链接可能已失效或返回了网页，请在电脑上确认该地址能直接下载 .ipa"
+            ])
+        }
         let info = LocalSigner.inspectIPA(dest)
         let finalName = info.name.isEmpty ? name : info.name
         let finalBid = info.bundleId.isEmpty ? bundleId : info.bundleId
