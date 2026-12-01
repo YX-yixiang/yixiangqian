@@ -274,7 +274,6 @@ struct ToolsView: View {
                 OnlineSignView()
                     .environmentObject(state)
             }
-
             .task {
                 if state.notices.isEmpty { await state.refreshNotices() }
                 if state.certs.isEmpty { await state.refreshCerts() }
@@ -309,7 +308,6 @@ struct ToolsView: View {
             active = t
         case .onlineSign:
             showOnlineSign = true
-
         default:
             active = t
         }
@@ -329,7 +327,6 @@ struct ToolsView: View {
         ToolItem(title: "WebDAV", icon: "cloud.fill", color: Color(hex: 0x14B8C4), kind: .webdav),
         ToolItem(title: "开发者", icon: "hammer.fill", color: Color(hex: 0xE8574A), kind: .developer),
         ToolItem(title: "插件库", icon: "square.grid.2x2.fill", color: Color(hex: 0x3D8BFD), kind: .plugin),
-
         ToolItem(title: "应用砸壳", icon: "shippingbox.fill", color: Color(hex: 0x34C759), kind: .shell),
         ToolItem(title: "发卡商城（开发中）", icon: "cart.fill", color: Color(hex: 0xF7913C), kind: .cardShop),
     ]
