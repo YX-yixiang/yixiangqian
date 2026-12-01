@@ -317,16 +317,30 @@ struct IconPack: Identifiable, Codable, Equatable {
     var color2: String = "#8BE28F"
     var shape: String = "squircle"   // squircle / circle / plain
     var outline: Bool = false
+    /// 远程 zip 包的下载地址（kind == "zip" 时有效）
+    var zip: String? = nil
+    /// 远程预览图前缀，拼 -0.png ~ -4.png 使用
+    var previewBase: String? = nil
 
     var id: String { slug }
+
+    var remoteZipURL: URL? {
+        guard let z = zip, !z.isEmpty else { return nil }
+        return URL(string: z)
+    }
+
+    func previewURL(_ index: Int) -> URL? {
+        guard let base = previewBase, !base.isEmpty else { return nil }
+        return URL(string: base + "-\(index).png")
+    }
 }
 
 enum IconPackStore {
     /// 内置的三套，随 App 走，不需要下载
     static let builtins: [IconPack] = [
-        IconPack(slug: "builtin-cream", name: "奶油", desc: "奶油绿底 + 白色图标", kind: "preset",
+        IconPack(slug: "builtin-cream", name: "奶油·纯色", desc: "奶油绿底 + 白色图标", kind: "preset",
                  color1: "#39C46E", color2: "#9BE7A8", shape: "squircle", outline: false),
-        IconPack(slug: "builtin-enamel", name: "珐琅", desc: "宝蓝底 + 细白线图标", kind: "preset",
+        IconPack(slug: "builtin-enamel", name: "珐琅·纯色", desc: "宝蓝底 + 细白线图标", kind: "preset",
                  color1: "#2F6BFF", color2: "#7FB0FF", shape: "squircle", outline: true),
         IconPack(slug: "builtin-mono", name: "描边", desc: "透明底 + 跟随主题色", kind: "preset",
                  color1: "#00000000", color2: "#00000000", shape: "plain", outline: true)
@@ -1454,10 +1468,13 @@ private struct RemotePack: Decodable {
     var slug: String?
     var name: String?
     var desc: String?
+    var kind: String?
     var color1: String?
     var color2: String?
     var shape: String?
     var outline: Bool?
+    var zip: String?
+    var previewBase: String?
 }
 
 private struct RemotePackList: Decodable {
@@ -1485,6 +1502,8 @@ struct IconPackStoreView: View {
     @State private var failed = false
     @State private var refreshCount = 0
     @State private var choice: PackChoice?
+    @State private var installing = ""
+    @State private var notice = ""
 
     private let symbols: [(filled: String, outline: String)] = [
         ("tray.full.fill", "tray"),
@@ -1513,6 +1532,24 @@ struct IconPackStoreView: View {
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 12) {
                         systemRow
+
+                        if !notice.isEmpty {
+                            HStack(spacing: 8) {
+                                if !installing.isEmpty {
+                                    ProgressView().tint(Brand.accent).scaleEffect(0.8)
+                                }
+                                Text(notice)
+                                    .font(.system(size: 12))
+                                    .foregroundColor(Brand.textSecond)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(Brand.cardLight)
+                            )
+                        }
 
                         if loading {
                             HStack(spacing: 8) {
@@ -1577,17 +1614,93 @@ struct IconPackStoreView: View {
 
     private func confirmChoice() {
         guard let choice else { return }
+        self.choice = nil
         switch choice {
         case .system:
             activeSlug = ""
+            tabBarVersion += 1
         case .pack(let p):
+            // 远程 zip 包还没落地时，先下载再换
+            if p.kind == "zip", IconPackStore.zipImage(slug: p.slug, index: 0) == nil {
+                Task { await installRemote(p) }
+                return
+            }
             let installed = IconPackStore.builtins.contains { $0.slug == p.slug }
                 || IconPackStore.downloaded().contains { $0.slug == p.slug }
             if !installed { IconPackStore.add(p) }
             activeSlug = p.slug
+            tabBarVersion += 1
         }
-        tabBarVersion += 1
-        self.choice = nil
+    }
+
+    /// 远程 zip 包：下载 → 解压到 Documents/IconPacks/<slug>/ → 启用
+    @MainActor
+    private func installRemote(_ pack: IconPack) async {
+        guard let url = pack.remoteZipURL else {
+            notice = "「\(pack.name)」没有下载地址"
+            return
+        }
+        installing = pack.slug
+        notice = "正在下载「\(pack.name)」…"
+        defer { installing = "" }
+
+        let fm = FileManager.default
+        do {
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 30
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            let (data, _) = try await URLSession.shared.data(for: req)
+            guard data.count > 1000 else { throw NSError(domain: "pack", code: -1) }
+
+            let tmpZip = fm.temporaryDirectory.appendingPathComponent("\(pack.slug)-\(UUID().uuidString).zip")
+            try data.write(to: tmpZip)
+
+            let tmpDir = fm.temporaryDirectory.appendingPathComponent("pack-\(UUID().uuidString)")
+            try? fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+            let code = yxq_unzip(tmpZip.path, tmpDir.path)
+            try? fm.removeItem(at: tmpZip)
+            guard code == 0 else {
+                try? fm.removeItem(at: tmpDir)
+                notice = "解压失败，请重试"
+                return
+            }
+
+            // 允许平铺，也允许放在一层子目录里
+            var source = tmpDir
+            if !fm.fileExists(atPath: tmpDir.appendingPathComponent("tab-0.png").path),
+               let subs = try? fm.contentsOfDirectory(at: tmpDir,
+                                                      includingPropertiesForKeys: [.isDirectoryKey],
+                                                      options: [.skipsHiddenFiles]) {
+                for d in subs where fm.fileExists(atPath: d.appendingPathComponent("tab-0.png").path) {
+                    source = d
+                    break
+                }
+            }
+            guard fm.fileExists(atPath: source.appendingPathComponent("tab-0.png").path) else {
+                try? fm.removeItem(at: tmpDir)
+                notice = "包里没有 tab-0.png"
+                return
+            }
+
+            let dest = IconPackStore.packsDir.appendingPathComponent(pack.slug, isDirectory: true)
+            try? fm.removeItem(at: dest)
+            try? fm.createDirectory(at: dest, withIntermediateDirectories: true)
+            for i in 0..<5 {
+                let from = source.appendingPathComponent("tab-\(i).png")
+                let to = dest.appendingPathComponent("tab-\(i).png")
+                if fm.fileExists(atPath: from.path) {
+                    try? fm.copyItem(at: from, to: to)
+                }
+            }
+            try? fm.removeItem(at: tmpDir)
+
+            IconPackStore.add(pack)
+            activeSlug = pack.slug
+            tabBarVersion += 1
+            notice = "已换上「\(pack.name)」"
+        } catch {
+            notice = "下载失败：\(error.localizedDescription)"
+        }
     }
 
     private var topBar: some View {
@@ -1705,14 +1818,23 @@ struct IconPackStoreView: View {
             Spacer()
 
             Button {
-                if !active { choice = .pack(pack) }
+                if !active && installing != pack.slug { choice = .pack(pack) }
             } label: {
-                Text(active ? "使用中" : (installed ? "使用" : "下载"))
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundColor(active ? Brand.textMuted : .white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 7)
-                    .background(Capsule().fill(active ? Brand.cardLight : Brand.accent))
+                Group {
+                    if installing == pack.slug {
+                        HStack(spacing: 5) {
+                            ProgressView().tint(.white).scaleEffect(0.65)
+                            Text("下载中")
+                        }
+                    } else {
+                        Text(active ? "使用中" : (installed ? "使用" : "下载"))
+                    }
+                }
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundColor(active ? Brand.textMuted : .white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(Capsule().fill(active ? Brand.cardLight : Brand.accent))
             }
             .buttonStyle(.plain)
         }
@@ -1732,6 +1854,16 @@ struct IconPackStoreView: View {
         if pack.kind == "zip",
            let ui = IconPackStore.zipImage(slug: pack.slug, index: index) {
             Image(uiImage: ui).resizable().scaledToFit().frame(width: 22, height: 22)
+        } else if pack.kind == "zip", let url = pack.previewURL(index) {
+            AsyncImage(url: url) { phase in
+                if let image = phase.image {
+                    image.resizable().scaledToFit()
+                } else {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Brand.cardLight)
+                }
+            }
+            .frame(width: 22, height: 22)
         } else if let ui = IconPackRenderer.image(pack: pack, index: index) {
             Image(uiImage: ui).resizable().scaledToFit().frame(width: 22, height: 22)
         } else {
@@ -1761,11 +1893,13 @@ struct IconPackStoreView: View {
                 return IconPack(slug: slug,
                                 name: name,
                                 desc: p.desc ?? "",
-                                kind: "preset",
+                                kind: p.kind ?? "preset",
                                 color1: p.color1 ?? "#34C759",
                                 color2: p.color2 ?? "#8BE28F",
                                 shape: p.shape ?? "squircle",
-                                outline: p.outline ?? false)
+                                outline: p.outline ?? false,
+                                zip: p.zip,
+                                previewBase: p.previewBase)
             }
             refreshCount += 1
         } catch {
