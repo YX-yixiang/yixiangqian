@@ -117,7 +117,11 @@ struct RootView: View {
     @ViewBuilder
     private func tabIcon(_ index: Int, filled: String, outline: String) -> some View {
         if let image = TabBarIconStore.image(index) {
-            Image(uiImage: image).renderingMode(.original)
+            Image(uiImage: image)
+                .renderingMode(.original)
+                .resizable()
+                .scaledToFit()
+                .frame(width: TabBarIconStore.displaySide, height: TabBarIconStore.displaySide)
         } else {
             Image(systemName: tabIconStyle == "outline" ? outline : filled)
         }

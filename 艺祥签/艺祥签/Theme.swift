@@ -450,8 +450,16 @@ enum TabBarIconStore {
             .appendingPathComponent("tabbar-\(index).png")
     }
 
+    /// 底栏图标统一输出的点尺寸（原图是 96px，不缩放会被按 96pt 渲染得很大）
+    static let displaySide: CGFloat = 26
+
     /// 优先级：单张自定义图 > 当前图标包 > 系统图标
     static func image(_ index: Int) -> UIImage? {
+        guard let raw = rawImage(index) else { return nil }
+        return sized(raw, side: displaySide)
+    }
+
+    private static func rawImage(_ index: Int) -> UIImage? {
         if let custom = UIImage(contentsOfFile: fileURL(index).path) {
             return custom
         }
@@ -461,6 +469,21 @@ enum TabBarIconStore {
             return IconPackStore.zipImage(slug: slug, index: index)
         }
         return IconPackRenderer.image(pack: pack, index: index)
+    }
+
+    private static func sized(_ image: UIImage, side: CGFloat) -> UIImage {
+        let format = UIGraphicsImageRendererFormat.default()
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format)
+        return renderer.image { _ in
+            let w = image.size.width, h = image.size.height
+            guard w > 0, h > 0 else { return }
+            let scale = min(side / w, side / h)
+            let size = CGSize(width: w * scale, height: h * scale)
+            image.draw(in: CGRect(x: (side - size.width) / 2,
+                                  y: (side - size.height) / 2,
+                                  width: size.width, height: size.height))
+        }
     }
 
     static func exists(_ index: Int) -> Bool {
@@ -1095,16 +1118,7 @@ struct ThemeSettingsView: View {
         VStack(alignment: .leading, spacing: 14) {
             blockTitle("图标包")
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 12) {
-                    systemIconCard
-                    ForEach(IconPackStore.all()) { pack in
-                        packCard(pack)
-                    }
-                }
-                .padding(.vertical, 4)
-                .padding(.horizontal, 2)
-            }
+            currentPackRow
 
             HStack(spacing: 10) {
                 Button {
@@ -1187,6 +1201,7 @@ struct ThemeSettingsView: View {
 
             Button {
                 TabBarIconStore.clearAll()
+                IconPackStore.activeSlug = ""
                 bumpTabBar()
                 iconRefresh += 1
             } label: {
@@ -1206,77 +1221,70 @@ struct ThemeSettingsView: View {
             }
             .buttonStyle(.plain)
 
-            tip("「实心 / 线框」改变系统图标风格；每一栏都可以从相册挑一张图当图标（建议用透明背景的 PNG，浅色深色都不糊）。")
+            tip("图标包统一收在「下载中心」里挑，选好会先确认再替换底栏五个图标；「实心 / 线框」只影响系统图标。每一栏也可以单独从相册挑一张图（建议用透明背景的 PNG）。")
         }
     }
 
-    private var systemIconCard: some View {
-        let active = IconPackStore.activeSlug.isEmpty
-        return VStack(spacing: 8) {
-            HStack(spacing: 3) {
+    /// 底栏页只显示当前在用的图标，具体有哪些包去「下载中心」看
+    private var currentPackRow: some View {
+        let slug = IconPackStore.activeSlug
+        let pack: IconPack? = slug.isEmpty ? nil : IconPackStore.pack(slug)
+        return HStack(spacing: 12) {
+            HStack(spacing: 4) {
                 ForEach(0..<5, id: \.self) { i in
-                    Image(systemName: tabIconStyle == "outline" ? tabItems[i].outline : tabItems[i].filled)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(Brand.textSecond)
-                        .frame(width: 20, height: 20)
+                    if let pack {
+                        packImage(pack, index: i)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 20, height: 20)
+                    } else {
+                        Image(systemName: tabIconStyle == "outline" ? tabItems[i].outline : tabItems[i].filled)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(Brand.textSecond)
+                            .frame(width: 20, height: 20)
+                    }
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 12)
             .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Brand.cardLight)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .stroke(active ? Brand.accent : Brand.stroke, lineWidth: active ? 2 : 1)
-                    )
+                RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Brand.cardLight)
             )
 
-            Text("系统图标")
-                .font(.system(size: 11.5, weight: active ? .semibold : .regular))
-                .foregroundColor(active ? Brand.accent : Brand.textSecond)
-        }
-        .contentShape(Rectangle())
-        .onTapGesture {
-            IconPackStore.activeSlug = ""
-            bumpTabBar()
-            iconRefresh += 1
-        }
-    }
-
-    private func packCard(_ pack: IconPack) -> some View {
-        let active = IconPackStore.activeSlug == pack.slug
-        return VStack(spacing: 8) {
-            HStack(spacing: 3) {
-                ForEach(0..<5, id: \.self) { i in
-                    packImage(pack, index: i)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 20, height: 20)
-                }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(pack?.name ?? "系统图标")
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundColor(Brand.textPrimary)
+                Text(pack == nil ? "当前使用系统自带图标" : "当前使用的图标包")
+                    .font(.system(size: 11))
+                    .foregroundColor(Brand.textMuted)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 12)
-            .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Brand.cardLight)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .stroke(active ? Brand.accent : Brand.stroke, lineWidth: active ? 2 : 1)
-                    )
-            )
 
-            Text(pack.name)
-                .font(.system(size: 11.5, weight: active ? .semibold : .regular))
-                .foregroundColor(active ? Brand.accent : Brand.textSecond)
+            Spacer(minLength: 0)
+
+            Button {
+                showPackStore = true
+            } label: {
+                Text("更换")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(Capsule().fill(Brand.accent))
+            }
+            .buttonStyle(.plain)
         }
-        .contentShape(Rectangle())
-        .onTapGesture {
-            IconPackStore.activeSlug = pack.slug
-            bumpTabBar()
-            iconRefresh += 1
-        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(Brand.card)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(Brand.stroke, lineWidth: 1)
+                )
+        )
     }
+
 
     private func packImage(_ pack: IconPack, index: Int) -> Image {
         if pack.kind == "zip",
@@ -1456,15 +1464,44 @@ private struct RemotePackList: Decodable {
     var packs: [RemotePack]?
 }
 
+enum PackChoice: Identifiable {
+    case system
+    case pack(IconPack)
+
+    var id: String {
+        if case .pack(let p) = self { return p.slug }
+        return "__system__"
+    }
+}
+
 struct IconPackStoreView: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage("yxq.tabbar.pack") private var activeSlug = ""
     @AppStorage("yxq.tabbar.version") private var tabBarVersion = 0
+    @AppStorage("yxq.tabicon.style") private var tabIconStyle = "filled"
 
     @State private var remote: [IconPack] = []
     @State private var loading = true
     @State private var failed = false
     @State private var refreshCount = 0
+    @State private var choice: PackChoice?
+
+    private let symbols: [(filled: String, outline: String)] = [
+        ("tray.full.fill", "tray"),
+        ("square.stack.3d.up.fill", "square.stack.3d.up"),
+        ("folder.fill", "folder"),
+        ("wrench.and.screwdriver.fill", "wrench.and.screwdriver"),
+        ("person.crop.circle.fill", "person.crop.circle")
+    ]
+
+    private var allPacks: [IconPack] {
+        var seen = Set<String>()
+        var list: [IconPack] = []
+        for p in IconPackStore.builtins + remote + IconPackStore.downloaded() {
+            if seen.insert(p.slug).inserted { list.append(p) }
+        }
+        return list
+    }
 
     var body: some View {
         ZStack {
@@ -1474,7 +1511,9 @@ struct IconPackStoreView: View {
                 topBar
 
                 ScrollView(showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        systemRow
+
                         if loading {
                             HStack(spacing: 8) {
                                 ProgressView().tint(Brand.accent)
@@ -1483,26 +1522,26 @@ struct IconPackStoreView: View {
                                     .foregroundColor(Brand.textMuted)
                             }
                             .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.top, 40)
-                        } else if remote.isEmpty {
+                            .padding(.vertical, 26)
+                        } else if allPacks.isEmpty {
                             VStack(spacing: 10) {
                                 Image(systemName: failed ? "wifi.slash" : "square.grid.2x2")
                                     .font(.system(size: 28, weight: .semibold))
                                     .foregroundColor(Brand.textMuted)
-                                Text(failed ? "加载失败，检查网络后点右上角刷新" : "服务器上还没有可下载的图标包")
+                                Text(failed ? "加载失败，检查网络后点右上角刷新" : "还没有可用的图标包")
                                     .font(.system(size: 12.5))
                                     .foregroundColor(Brand.textMuted)
                                     .multilineTextAlignment(.center)
                             }
                             .frame(maxWidth: .infinity)
-                            .padding(.top, 50)
+                            .padding(.vertical, 36)
                         } else {
-                            ForEach(remote) { pack in
+                            ForEach(allPacks) { pack in
                                 row(pack)
                             }
                         }
 
-                        Text("图标包会同时替换底栏五个图标；想单独换某一栏，用「底栏 → 自定义图标」。导入的 .zip 里需包含 tab-0.png ~ tab-4.png。")
+                        Text("点一下就成套替换底栏五个图标，会先弹窗确认。想单独换某一栏，用「底栏 → 自定义图标」。导入的 .zip 里需包含 tab-0.png ~ tab-4.png。")
                             .font(.system(size: 11))
                             .foregroundColor(Brand.textMuted)
                             .lineSpacing(3)
@@ -1515,6 +1554,40 @@ struct IconPackStoreView: View {
             }
         }
         .task { await load() }
+        .alert("更换底栏图标", isPresented: Binding(
+            get: { choice != nil },
+            set: { if !$0 { choice = nil } }
+        )) {
+            Button("取消", role: .cancel) { choice = nil }
+            Button("更换") { confirmChoice() }
+        } message: {
+            Text(alertMessage)
+        }
+    }
+
+    private var alertMessage: String {
+        guard let choice else { return "" }
+        switch choice {
+        case .system:
+            return "底栏会恢复成系统自带的图标。"
+        case .pack(let p):
+            return "底栏五个图标会换成「\(p.name)」，随时可以再换回来。"
+        }
+    }
+
+    private func confirmChoice() {
+        guard let choice else { return }
+        switch choice {
+        case .system:
+            activeSlug = ""
+        case .pack(let p):
+            let installed = IconPackStore.builtins.contains { $0.slug == p.slug }
+                || IconPackStore.downloaded().contains { $0.slug == p.slug }
+            if !installed { IconPackStore.add(p) }
+            activeSlug = p.slug
+        }
+        tabBarVersion += 1
+        self.choice = nil
     }
 
     private var topBar: some View {
@@ -1552,15 +1625,65 @@ struct IconPackStoreView: View {
         .frame(height: 50)
     }
 
+    private var systemRow: some View {
+        let active = activeSlug.isEmpty
+        return HStack(spacing: 12) {
+            HStack(spacing: 4) {
+                ForEach(0..<5, id: \.self) { i in
+                    Image(systemName: tabIconStyle == "outline" ? symbols[i].outline : symbols[i].filled)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(Brand.textSecond)
+                        .frame(width: 22, height: 22)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Brand.cardLight)
+            )
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("系统图标")
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundColor(Brand.textPrimary)
+                Text("跟随「实心 / 线框」设置")
+                    .font(.system(size: 11))
+                    .foregroundColor(Brand.textMuted)
+            }
+
+            Spacer()
+
+            Button {
+                if !active { choice = .system }
+            } label: {
+                Text(active ? "使用中" : "使用")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(active ? Brand.textMuted : .white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(Capsule().fill(active ? Brand.cardLight : Brand.accent))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Brand.card)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(active ? Brand.accent.opacity(0.55) : Brand.stroke, lineWidth: 1)
+                )
+        )
+    }
+
     private func row(_ pack: IconPack) -> some View {
-        let installed = IconPackStore.downloaded().contains { $0.slug == pack.slug }
+        let installed = IconPackStore.builtins.contains { $0.slug == pack.slug }
+            || IconPackStore.downloaded().contains { $0.slug == pack.slug }
         let active = activeSlug == pack.slug
         return HStack(spacing: 12) {
             HStack(spacing: 3) {
                 ForEach(0..<5, id: \.self) { i in
-                    if let ui = IconPackRenderer.image(pack: pack, index: i) {
-                        Image(uiImage: ui).resizable().scaledToFit().frame(width: 22, height: 22)
-                    }
+                    preview(pack, index: i)
                 }
             }
             .padding(.horizontal, 8)
@@ -1582,20 +1705,14 @@ struct IconPackStoreView: View {
             Spacer()
 
             Button {
-                if !installed {
-                    IconPackStore.add(pack)
-                }
-                activeSlug = pack.slug
-                tabBarVersion += 1
+                if !active { choice = .pack(pack) }
             } label: {
                 Text(active ? "使用中" : (installed ? "使用" : "下载"))
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundColor(active ? Brand.textMuted : .white)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 7)
-                    .background(
-                        Capsule().fill(active ? Brand.cardLight : Brand.accent)
-                    )
+                    .background(Capsule().fill(active ? Brand.cardLight : Brand.accent))
             }
             .buttonStyle(.plain)
         }
@@ -1603,8 +1720,26 @@ struct IconPackStoreView: View {
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(Brand.card)
-                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Brand.stroke, lineWidth: 1))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(active ? Brand.accent.opacity(0.55) : Brand.stroke, lineWidth: 1)
+                )
         )
+    }
+
+    @ViewBuilder
+    private func preview(_ pack: IconPack, index: Int) -> some View {
+        if pack.kind == "zip",
+           let ui = IconPackStore.zipImage(slug: pack.slug, index: index) {
+            Image(uiImage: ui).resizable().scaledToFit().frame(width: 22, height: 22)
+        } else if let ui = IconPackRenderer.image(pack: pack, index: index) {
+            Image(uiImage: ui).resizable().scaledToFit().frame(width: 22, height: 22)
+        } else {
+            Image(systemName: "app.fill")
+                .font(.system(size: 16))
+                .foregroundColor(Brand.textMuted)
+                .frame(width: 22, height: 22)
+        }
     }
 
     private func load() async {
