@@ -176,6 +176,18 @@ extension UIColor {
             alpha: alpha
         )
     }
+
+    /// 支持 #RRGGBB / #AARRGGBB
+    convenience init?(hexString: String) {
+        var s = hexString.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("#") { s.removeFirst() }
+        guard s.count == 6 || s.count == 8, let v = UInt32(s, radix: 16) else { return nil }
+        if s.count == 8 {
+            self.init(hex: v & 0xFFFFFF, alpha: CGFloat((v >> 24) & 0xFF) / 255)
+        } else {
+            self.init(hex: v)
+        }
+    }
 }
 
 extension View {
@@ -292,7 +304,145 @@ enum LaunchCoverStore {
     }
 }
 
-// MARK: - 底栏图标存储（自定义图片）
+// MARK: - 底栏图标存储（自定义图片 / 图标包）
+
+/// 一套底栏图标包（下载中心下发的都是 preset，本地导入的是 zip）
+struct IconPack: Identifiable, Codable, Equatable {
+    var slug: String
+    var name: String
+    var desc: String = ""
+    /// preset = 按参数在本地渲染；zip = 用户导入的 PNG 包
+    var kind: String = "preset"
+    var color1: String = "#34C759"
+    var color2: String = "#8BE28F"
+    var shape: String = "squircle"   // squircle / circle / plain
+    var outline: Bool = false
+
+    var id: String { slug }
+}
+
+enum IconPackStore {
+    /// 内置的三套，随 App 走，不需要下载
+    static let builtins: [IconPack] = [
+        IconPack(slug: "builtin-cream", name: "奶油", desc: "奶油绿底 + 白色图标", kind: "preset",
+                 color1: "#39C46E", color2: "#9BE7A8", shape: "squircle", outline: false),
+        IconPack(slug: "builtin-enamel", name: "珐琅", desc: "宝蓝底 + 细白线图标", kind: "preset",
+                 color1: "#2F6BFF", color2: "#7FB0FF", shape: "squircle", outline: true),
+        IconPack(slug: "builtin-mono", name: "描边", desc: "透明底 + 跟随主题色", kind: "preset",
+                 color1: "#00000000", color2: "#00000000", shape: "plain", outline: true)
+    ]
+
+    static var packsDir: URL {
+        let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("IconPacks", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }
+
+    /// 已下载 / 导入的包（存 UserDefaults）
+    static func downloaded() -> [IconPack] {
+        guard let data = UserDefaults.standard.data(forKey: "yxq.iconpacks"),
+              let list = try? JSONDecoder().decode([IconPack].self, from: data) else { return [] }
+        return list
+    }
+
+    static func saveDownloaded(_ list: [IconPack]) {
+        if let data = try? JSONEncoder().encode(list) {
+            UserDefaults.standard.set(data, forKey: "yxq.iconpacks")
+        }
+    }
+
+    static func add(_ pack: IconPack) {
+        var list = downloaded()
+        if let idx = list.firstIndex(where: { $0.slug == pack.slug }) {
+            list[idx] = pack
+        } else {
+            list.append(pack)
+        }
+        saveDownloaded(list)
+    }
+
+    static func remove(_ slug: String) {
+        saveDownloaded(downloaded().filter { $0.slug != slug })
+        try? FileManager.default.removeItem(at: packsDir.appendingPathComponent(slug))
+    }
+
+    static func all() -> [IconPack] {
+        builtins + downloaded()
+    }
+
+    static func pack(_ slug: String) -> IconPack? {
+        all().first { $0.slug == slug }
+    }
+
+    static var activeSlug: String {
+        get { UserDefaults.standard.string(forKey: "yxq.tabbar.pack") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "yxq.tabbar.pack") }
+    }
+
+    /// zip 包里的第 index 张图标
+    static func zipImage(slug: String, index: Int) -> UIImage? {
+        UIImage(contentsOfFile: packsDir.appendingPathComponent("\(slug)/tab-\(index).png").path)
+    }
+}
+
+/// 把 preset 参数渲染成 96×96 的图标（结果缓存，避免每次滚动重画）
+enum IconPackRenderer {
+    static let symbols: [(filled: String, outline: String)] = [
+        ("tray.full.fill", "tray"),
+        ("square.stack.3d.up.fill", "square.stack.3d.up"),
+        ("folder.fill", "folder"),
+        ("wrench.and.screwdriver.fill", "wrench.and.screwdriver"),
+        ("person.crop.circle.fill", "person.crop.circle")
+    ]
+
+    private static var cache: [String: UIImage] = [:]
+
+    static func image(pack: IconPack, index: Int, side: CGFloat = 96) -> UIImage? {
+        guard index >= 0, index < symbols.count else { return nil }
+        let key = "\(pack.slug)-\(index)-\(Int(side))-\(pack.outline)-\(Palette.shared.accentKey)"
+        if let hit = cache[key] { return hit }
+        let pair = symbols[index]
+        let tint: UIColor
+        let bg: (UIColor, UIColor)?
+        switch pack.shape {
+        case "plain":
+            tint = UIColor(Brand.accent)
+            bg = nil
+        default:
+            tint = .white
+            bg = (UIColor(hexString: pack.color1) ?? .systemGreen,
+                  UIColor(hexString: pack.color2) ?? .systemGreen)
+        }
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: side, height: side))
+        let image = renderer.image { ctx in
+            if let bg {
+                let rect = CGRect(x: 0, y: 0, width: side, height: side)
+                let path = UIBezierPath(roundedRect: rect, cornerRadius: pack.shape == "circle" ? side / 2 : side * 0.26)
+                path.addClip()
+                if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                                             colors: [bg.0.cgColor, bg.1.cgColor] as CFArray,
+                                             locations: [0, 1]) {
+                    ctx.cgContext.drawLinearGradient(gradient,
+                                                     start: CGPoint(x: 0, y: 0),
+                                                     end: CGPoint(x: side, y: side),
+                                                     options: [])
+                }
+            }
+            let config = UIImage.SymbolConfiguration(pointSize: side * 0.46, weight: pack.outline ? .regular : .semibold)
+            let name = pack.outline ? pair.outline : pair.filled
+            guard let symbol = UIImage(systemName: name, withConfiguration: config)?
+                .withTintColor(tint, renderingMode: .alwaysOriginal) else { return }
+            let s = symbol.size
+            symbol.draw(in: CGRect(x: (side - s.width) / 2, y: (side - s.height) / 2,
+                                   width: s.width, height: s.height))
+        }
+        cache[key] = image
+        return image
+    }
+
+    static func clearCache() { cache.removeAll() }
+}
 
 enum TabBarIconStore {
     static func fileURL(_ index: Int) -> URL {
@@ -300,8 +450,17 @@ enum TabBarIconStore {
             .appendingPathComponent("tabbar-\(index).png")
     }
 
+    /// 优先级：单张自定义图 > 当前图标包 > 系统图标
     static func image(_ index: Int) -> UIImage? {
-        UIImage(contentsOfFile: fileURL(index).path)
+        if let custom = UIImage(contentsOfFile: fileURL(index).path) {
+            return custom
+        }
+        let slug = IconPackStore.activeSlug
+        guard !slug.isEmpty, let pack = IconPackStore.pack(slug) else { return nil }
+        if pack.kind == "zip" {
+            return IconPackStore.zipImage(slug: slug, index: index)
+        }
+        return IconPackRenderer.image(pack: pack, index: index)
     }
 
     static func exists(_ index: Int) -> Bool {
@@ -535,6 +694,7 @@ struct ThemeSettingsView: View {
     @State private var tab = 0
     @State private var customCover: UIImage? = LaunchCoverStore.image()
     @State private var showCoverPreview = false
+    @State private var showPackStore = false
     @State private var iconRefresh = 0
 
     private let tabs = ["外观", "配色", "启动画面", "底栏"]
@@ -579,6 +739,9 @@ struct ThemeSettingsView: View {
             }
         }
         .onAppear { palette.setAccent(accentKey) }
+        .sheet(isPresented: $showPackStore) {
+            IconPackStoreView()
+        }
     }
 
     private var currentStyle: LaunchStyle {
@@ -760,6 +923,10 @@ struct ThemeSettingsView: View {
                     Button {
                         accentKey = theme.rawValue
                         palette.setAccent(theme.rawValue)
+                        // 透明底图标包跟随主题色，换色要重画
+                        IconPackRenderer.clearCache()
+                        bumpTabBar()
+                        iconRefresh += 1
                     } label: {
                         VStack(spacing: 7) {
                             ZStack {
@@ -926,7 +1093,54 @@ struct ThemeSettingsView: View {
 
     private var tabBarBlock: some View {
         VStack(alignment: .leading, spacing: 14) {
+            blockTitle("图标包")
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    systemIconCard
+                    ForEach(IconPackStore.all()) { pack in
+                        packCard(pack)
+                    }
+                }
+                .padding(.vertical, 4)
+                .padding(.horizontal, 2)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    showPackStore = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "square.grid.2x2.fill").font(.system(size: 12, weight: .semibold))
+                        Text("下载中心").font(.system(size: 13.5, weight: .semibold))
+                    }
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Brand.gradient))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    importPack()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "square.and.arrow.down").font(.system(size: 12, weight: .semibold))
+                        Text("导入").font(.system(size: 13.5, weight: .semibold))
+                    }
+                    .foregroundColor(Brand.textPrimary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Brand.cardLight)
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+
             blockTitle("图标风格")
+                .padding(.top, 4)
 
             HStack(spacing: 4) {
                 ForEach([("filled", "实心"), ("outline", "线框")], id: \.0) { item in
@@ -994,6 +1208,138 @@ struct ThemeSettingsView: View {
 
             tip("「实心 / 线框」改变系统图标风格；每一栏都可以从相册挑一张图当图标（建议用透明背景的 PNG，浅色深色都不糊）。")
         }
+    }
+
+    private var systemIconCard: some View {
+        let active = IconPackStore.activeSlug.isEmpty
+        return VStack(spacing: 8) {
+            HStack(spacing: 3) {
+                ForEach(0..<5, id: \.self) { i in
+                    Image(systemName: tabIconStyle == "outline" ? tabItems[i].outline : tabItems[i].filled)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(Brand.textSecond)
+                        .frame(width: 20, height: 20)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 12)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(Brand.cardLight)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(active ? Brand.accent : Brand.stroke, lineWidth: active ? 2 : 1)
+                    )
+            )
+
+            Text("系统图标")
+                .font(.system(size: 11.5, weight: active ? .semibold : .regular))
+                .foregroundColor(active ? Brand.accent : Brand.textSecond)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            IconPackStore.activeSlug = ""
+            bumpTabBar()
+            iconRefresh += 1
+        }
+    }
+
+    private func packCard(_ pack: IconPack) -> some View {
+        let active = IconPackStore.activeSlug == pack.slug
+        return VStack(spacing: 8) {
+            HStack(spacing: 3) {
+                ForEach(0..<5, id: \.self) { i in
+                    packImage(pack, index: i)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 20, height: 20)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 12)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(Brand.cardLight)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(active ? Brand.accent : Brand.stroke, lineWidth: active ? 2 : 1)
+                    )
+            )
+
+            Text(pack.name)
+                .font(.system(size: 11.5, weight: active ? .semibold : .regular))
+                .foregroundColor(active ? Brand.accent : Brand.textSecond)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            IconPackStore.activeSlug = pack.slug
+            bumpTabBar()
+            iconRefresh += 1
+        }
+    }
+
+    private func packImage(_ pack: IconPack, index: Int) -> Image {
+        if pack.kind == "zip",
+           let ui = IconPackStore.zipImage(slug: pack.slug, index: index) {
+            return Image(uiImage: ui)
+        }
+        if let ui = IconPackRenderer.image(pack: pack, index: index) {
+            return Image(uiImage: ui)
+        }
+        return Image(systemName: "app.fill")
+    }
+
+    /// 导入 .zip：包里放 tab-0.png ~ tab-4.png（也可放在一个子文件夹里）
+    private func importPack() {
+        FilePickerCoordinator.present([.zip]) { url in
+            guard let url else { return }
+            Task { @MainActor in
+                await installZipPack(from: url)
+            }
+        }
+    }
+
+    @MainActor
+    private func installZipPack(from url: URL) async {
+        let fm = FileManager.default
+        let slug = "zip-\(Int(Date().timeIntervalSince1970))"
+        let tmp = fm.temporaryDirectory.appendingPathComponent("pack-\(slug)")
+        try? fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+        let code = yxq_unzip(url.path, tmp.path)
+        guard code == 0 else { return }
+
+        // 在根目录或一层子目录里找 tab-0.png
+        var source = tmp
+        if !fm.fileExists(atPath: tmp.appendingPathComponent("tab-0.png").path),
+           let subs = try? fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
+            let dirs = subs.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+            for d in dirs where fm.fileExists(atPath: d.appendingPathComponent("tab-0.png").path) {
+                source = d
+                break
+            }
+        }
+        guard fm.fileExists(atPath: source.appendingPathComponent("tab-0.png").path) else {
+            try? fm.removeItem(at: tmp)
+            return
+        }
+
+        let dest = IconPackStore.packsDir.appendingPathComponent(slug, isDirectory: true)
+        try? fm.createDirectory(at: dest, withIntermediateDirectories: true)
+        for i in 0..<5 {
+            let from = source.appendingPathComponent("tab-\(i).png")
+            let to = dest.appendingPathComponent("tab-\(i).png")
+            if fm.fileExists(atPath: from.path) {
+                try? fm.copyItem(at: from, to: to)
+            }
+        }
+        try? fm.removeItem(at: tmp)
+
+        let name = url.deletingPathExtension().lastPathComponent
+        IconPackStore.add(IconPack(slug: slug, name: String(name.prefix(6)), desc: "本地导入", kind: "zip"))
+        IconPackStore.activeSlug = slug
+        bumpTabBar()
+        iconRefresh += 1
     }
 
     private func tabIconRow(index: Int, item: (name: String, filled: String, outline: String)) -> some View {
@@ -1091,5 +1437,204 @@ struct ThemeSettingsView: View {
             .lineSpacing(3)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.top, 2)
+    }
+}
+
+// MARK: - 图标包下载中心
+
+private struct RemotePack: Decodable {
+    var slug: String?
+    var name: String?
+    var desc: String?
+    var color1: String?
+    var color2: String?
+    var shape: String?
+    var outline: Bool?
+}
+
+private struct RemotePackList: Decodable {
+    var packs: [RemotePack]?
+}
+
+struct IconPackStoreView: View {
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage("yxq.tabbar.pack") private var activeSlug = ""
+    @AppStorage("yxq.tabbar.version") private var tabBarVersion = 0
+
+    @State private var remote: [IconPack] = []
+    @State private var loading = true
+    @State private var failed = false
+    @State private var refreshCount = 0
+
+    var body: some View {
+        ZStack {
+            Brand.bgGradient.ignoresSafeArea()
+
+            VStack(spacing: 10) {
+                topBar
+
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 16) {
+                        if loading {
+                            HStack(spacing: 8) {
+                                ProgressView().tint(Brand.accent)
+                                Text("正在读取图标包…")
+                                    .font(.system(size: 12.5))
+                                    .foregroundColor(Brand.textMuted)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.top, 40)
+                        } else if remote.isEmpty {
+                            VStack(spacing: 10) {
+                                Image(systemName: failed ? "wifi.slash" : "square.grid.2x2")
+                                    .font(.system(size: 28, weight: .semibold))
+                                    .foregroundColor(Brand.textMuted)
+                                Text(failed ? "加载失败，检查网络后点右上角刷新" : "服务器上还没有可下载的图标包")
+                                    .font(.system(size: 12.5))
+                                    .foregroundColor(Brand.textMuted)
+                                    .multilineTextAlignment(.center)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 50)
+                        } else {
+                            ForEach(remote) { pack in
+                                row(pack)
+                            }
+                        }
+
+                        Text("图标包会同时替换底栏五个图标；想单独换某一栏，用「底栏 → 自定义图标」。导入的 .zip 里需包含 tab-0.png ~ tab-4.png。")
+                            .font(.system(size: 11))
+                            .foregroundColor(Brand.textMuted)
+                            .lineSpacing(3)
+                            .padding(.top, 6)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 36)
+                }
+                .id(refreshCount)
+            }
+        }
+        .task { await load() }
+    }
+
+    private var topBar: some View {
+        ZStack {
+            Text("图标包下载中心")
+                .font(.system(size: 17, weight: .semibold, design: .rounded))
+                .foregroundColor(Brand.textPrimary)
+
+            HStack {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(Brand.textPrimary)
+                        .frame(width: 34, height: 34)
+                        .background(Circle().fill(Brand.card))
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                Button {
+                    Task { await load() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(Brand.accent)
+                        .frame(width: 34, height: 34)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 50)
+    }
+
+    private func row(_ pack: IconPack) -> some View {
+        let installed = IconPackStore.downloaded().contains { $0.slug == pack.slug }
+        let active = activeSlug == pack.slug
+        return HStack(spacing: 12) {
+            HStack(spacing: 3) {
+                ForEach(0..<5, id: \.self) { i in
+                    if let ui = IconPackRenderer.image(pack: pack, index: i) {
+                        Image(uiImage: ui).resizable().scaledToFit().frame(width: 22, height: 22)
+                    }
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Brand.cardLight)
+            )
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(pack.name)
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundColor(Brand.textPrimary)
+                Text(pack.desc.isEmpty ? "成套底栏图标" : pack.desc)
+                    .font(.system(size: 11))
+                    .foregroundColor(Brand.textMuted)
+                    .lineLimit(1)
+            }
+
+            Spacer()
+
+            Button {
+                if !installed {
+                    IconPackStore.add(pack)
+                }
+                activeSlug = pack.slug
+                tabBarVersion += 1
+            } label: {
+                Text(active ? "使用中" : (installed ? "使用" : "下载"))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(active ? Brand.textMuted : .white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(
+                        Capsule().fill(active ? Brand.cardLight : Brand.accent)
+                    )
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Brand.card)
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Brand.stroke, lineWidth: 1))
+        )
+    }
+
+    private func load() async {
+        loading = true
+        failed = false
+        defer { loading = false }
+        guard let url = URL(string: "https://sign.yixsc.cn/themes.json") else {
+            failed = true
+            return
+        }
+        do {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 12
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            let (data, _) = try await URLSession.shared.data(for: request)
+            let list = try JSONDecoder().decode(RemotePackList.self, from: data)
+            remote = (list.packs ?? []).compactMap { p in
+                guard let slug = p.slug, let name = p.name else { return nil }
+                return IconPack(slug: slug,
+                                name: name,
+                                desc: p.desc ?? "",
+                                kind: "preset",
+                                color1: p.color1 ?? "#34C759",
+                                color2: p.color2 ?? "#8BE28F",
+                                shape: p.shape ?? "squircle",
+                                outline: p.outline ?? false)
+            }
+            refreshCount += 1
+        } catch {
+            failed = true
+        }
     }
 }
