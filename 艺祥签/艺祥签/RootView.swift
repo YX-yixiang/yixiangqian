@@ -14,6 +14,8 @@ struct RootView: View {
     @AppStorage("yxq.accent") private var accentKey = "default"
     @AppStorage("yxq.launch") private var launchKey = "brand"
     @AppStorage("yxq.surface") private var surface = "standard"
+    @AppStorage("yxq.tabicon.style") private var tabIconStyle = "filled"
+    @AppStorage("yxq.tabbar.version") private var tabBarVersion = 0
     @AppStorage("yxq.agreement.accepted") private var agreementAccepted = false
     /// 冷启动时先盖一层启动画面，约 1 秒后淡出
     @State private var showLaunchCover = true
@@ -28,27 +30,28 @@ struct RootView: View {
 
             TabView(selection: $tab) {
                 SourceView()
-                    .tabItem { Label("软件源", systemImage: "tray.full.fill") }
+                    .tabItem { Label { Text("软件源") } icon: { tabIcon(0, filled: "tray.full.fill", outline: "tray") } }
                     .tag(Tab.source)
 
                 SignView()
-                    .tabItem { Label("应用", systemImage: "square.stack.3d.up.fill") }
+                    .tabItem { Label { Text("应用") } icon: { tabIcon(1, filled: "square.stack.3d.up.fill", outline: "square.stack.3d.up") } }
                     .tag(Tab.sign)
 
                 FilesView()
-                    .tabItem { Label("文件", systemImage: "folder.fill") }
+                    .tabItem { Label { Text("文件") } icon: { tabIcon(2, filled: "folder.fill", outline: "folder") } }
                     .tag(Tab.files)
 
                 ToolsView()
-                    .tabItem { Label("工具", systemImage: "wrench.and.screwdriver.fill") }
+                    .tabItem { Label { Text("工具") } icon: { tabIcon(3, filled: "wrench.and.screwdriver.fill", outline: "wrench.and.screwdriver") } }
                     .tag(Tab.home)
 
                 MeView()
-                    .tabItem { Label("我的", systemImage: "person.crop.circle") }
+                    .tabItem { Label { Text("我的") } icon: { tabIcon(4, filled: "person.crop.circle.fill", outline: "person.crop.circle") } }
                     .tag(Tab.me)
             }
             .tint(Brand.accent)
             .environment(\.yxqGlass, surface == "glass")
+            .id("tab-\(surface)-\(tabIconStyle)-\(tabBarVersion)")
         }
         .preferredColorScheme(appearance == "light" ? .light : (appearance == "dark" ? .dark : nil))
         .onAppear {
@@ -109,6 +112,16 @@ struct RootView: View {
     }
 
     // 离线状态在后台静默处理，不再显示顶部离线弹窗
+
+    /// 底栏图标：优先用自定义图片，否则用系统图标（实心 / 线框）
+    @ViewBuilder
+    private func tabIcon(_ index: Int, filled: String, outline: String) -> some View {
+        if let image = TabBarIconStore.image(index) {
+            Image(uiImage: image).renderingMode(.original)
+        } else {
+            Image(systemName: tabIconStyle == "outline" ? outline : filled)
+        }
+    }
 }
 
 // 首次启动阅读确认

@@ -100,12 +100,18 @@ enum Brand {
     // 背景 / 卡片 / 文字
     static let background  = dyn(0xF7F8FB, 0x000000)
     static let background2 = dyn(0xEFF2F7, 0x080A0F)
-    static let card        = dyn(0xFFFFFF, 0x14161C)
-    static let cardLight   = dyn(0xF2F4F7, 0x1D2028)
     static let stroke      = dyn(0xD7DEEB, 0x2C3038, alpha: 0.9)
     static let textPrimary = dyn(0x101A2C, 0xEDF1F7)
     static let textSecond  = dyn(0x4C5A75, 0x9AA5B5)
     static let textMuted   = dyn(0x8894A8, 0x66707E)
+
+    /// 卡片底色：毛玻璃模式下自动变半透明，所有用 Brand.card 的地方一起生效
+    static var card: Color {
+        glass ? dyn(0xFFFFFF, 0x1B1F27, alpha: 0.5) : dyn(0xFFFFFF, 0x14161C)
+    }
+    static var cardLight: Color {
+        glass ? dyn(0xFFFFFF, 0x23272F, alpha: 0.4) : dyn(0xF2F4F7, 0x1D2028)
+    }
 
     // 主题色：跟随「主题颜色」设置
     static var accent: Color { Palette.shared.accent.color }
@@ -283,6 +289,53 @@ enum LaunchCoverStore {
 
     static func clear() {
         try? FileManager.default.removeItem(at: fileURL)
+    }
+}
+
+// MARK: - 底栏图标存储（自定义图片）
+
+enum TabBarIconStore {
+    static func fileURL(_ index: Int) -> URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("tabbar-\(index).png")
+    }
+
+    static func image(_ index: Int) -> UIImage? {
+        UIImage(contentsOfFile: fileURL(index).path)
+    }
+
+    static func exists(_ index: Int) -> Bool {
+        FileManager.default.fileExists(atPath: fileURL(index).path)
+    }
+
+    @discardableResult
+    static func save(_ image: UIImage, index: Int) -> Bool {
+        let side: CGFloat = 96
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: side, height: side))
+        let scaled = renderer.image { _ in
+            let w = image.size.width, h = image.size.height
+            guard w > 0, h > 0 else { return }
+            let scale = min(side / w, side / h)
+            let size = CGSize(width: w * scale, height: h * scale)
+            image.draw(in: CGRect(x: (side - size.width) / 2,
+                                  y: (side - size.height) / 2,
+                                  width: size.width, height: size.height))
+        }
+        guard let data = scaled.pngData() else { return false }
+        do {
+            try data.write(to: fileURL(index), options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    static func clear(_ index: Int) {
+        try? FileManager.default.removeItem(at: fileURL(index))
+    }
+
+    static func clearAll() {
+        for i in 0..<6 { clear(i) }
     }
 }
 
@@ -476,12 +529,15 @@ struct ThemeSettingsView: View {
     @AppStorage("yxq.accent") private var accentKey = "default"
     @AppStorage("yxq.surface") private var surface = "standard"
     @AppStorage("yxq.launch") private var launch = "brand"
+    @AppStorage("yxq.tabicon.style") private var tabIconStyle = "filled"
+    @AppStorage("yxq.tabbar.version") private var tabBarVersion = 0
 
     @State private var tab = 0
     @State private var customCover: UIImage? = LaunchCoverStore.image()
     @State private var showCoverPreview = false
+    @State private var iconRefresh = 0
 
-    private let tabs = ["外观", "配色", "启动画面"]
+    private let tabs = ["外观", "配色", "启动画面", "底栏"]
 
     var body: some View {
         ZStack {
@@ -498,16 +554,21 @@ struct ThemeSettingsView: View {
                             surfaceBlock
                         } else if tab == 1 {
                             accentBlock
-                        } else {
+                        } else if tab == 2 {
                             launchBlock
+                        } else {
+                            tabBarBlock
                         }
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 4)
                     .padding(.bottom, 44)
                 }
+                .id(iconRefresh)
             }
         }
+        // 外观模式在本页也要立即生效，不等关闭弹窗
+        .preferredColorScheme(appearance == "light" ? .light : (appearance == "dark" ? .dark : nil))
         .overlay {
             if showCoverPreview {
                 LaunchCoverView(style: currentStyle, custom: customCover)
@@ -638,13 +699,15 @@ struct ThemeSettingsView: View {
                     .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Brand.stroke, lineWidth: 1))
             )
 
-            tip("改动后部分卡片会变半透明，具体效果在主页、软件源、文件页都能看到。")
+            tip("毛玻璃＝卡片半透明 + 背景虚化，作用到全 App 的卡片（主页、软件源、文件、工具、我的）。切换后点「完成」返回即可看到整体效果。")
         }
     }
 
     private func surfaceRow(key: String, title: String, desc: String, icon: String) -> some View {
         Button {
             surface = key
+            bumpTabBar()          // 让主界面按新质感重建一次，立即生效
+            iconRefresh += 1      // 本页卡片的预览也一起刷新
         } label: {
             HStack(spacing: 12) {
                 ZStack {
@@ -849,6 +912,158 @@ struct ThemeSettingsView: View {
 
             tip("启动画面会在 App 冷启动时显示约 1 秒后淡出；改完下次打开生效，点「全屏预览」可先看效果。")
         }
+    }
+
+    // MARK: 底栏
+
+    private let tabItems: [(name: String, filled: String, outline: String)] = [
+        ("软件源", "tray.full.fill", "tray"),
+        ("应用", "square.stack.3d.up.fill", "square.stack.3d.up"),
+        ("文件", "folder.fill", "folder"),
+        ("工具", "wrench.and.screwdriver.fill", "wrench.and.screwdriver"),
+        ("我的", "person.crop.circle.fill", "person.crop.circle")
+    ]
+
+    private var tabBarBlock: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            blockTitle("图标风格")
+
+            HStack(spacing: 4) {
+                ForEach([("filled", "实心"), ("outline", "线框")], id: \.0) { item in
+                    let key = item.0
+                    let name = item.1
+                    Button {
+                        tabIconStyle = key
+                        bumpTabBar()
+                    } label: {
+                        Text(name)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(tabIconStyle == key ? Brand.textPrimary : Brand.textMuted)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .fill(tabIconStyle == key ? Brand.card : Color.clear)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(4)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Brand.cardLight)
+            )
+
+            blockTitle("自定义图标")
+                .padding(.top, 2)
+
+            VStack(spacing: 0) {
+                ForEach(Array(tabItems.enumerated()), id: \.offset) { pair in
+                    tabIconRow(index: pair.offset, item: pair.element)
+                    if pair.offset < tabItems.count - 1 {
+                        Rectangle().fill(Brand.stroke).frame(height: 1).padding(.leading, 60)
+                    }
+                }
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(Brand.card)
+                    .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Brand.stroke, lineWidth: 1))
+            )
+
+            Button {
+                TabBarIconStore.clearAll()
+                bumpTabBar()
+                iconRefresh += 1
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.counterclockwise")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text("全部恢复默认")
+                        .font(.system(size: 14, weight: .semibold))
+                }
+                .foregroundColor(Brand.textSecond)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(Brand.cardLight)
+                )
+            }
+            .buttonStyle(.plain)
+
+            tip("「实心 / 线框」改变系统图标风格；每一栏都可以从相册挑一张图当图标（建议用透明背景的 PNG，浅色深色都不糊）。")
+        }
+    }
+
+    private func tabIconRow(index: Int, item: (name: String, filled: String, outline: String)) -> some View {
+        let custom = TabBarIconStore.image(index)
+        return HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Brand.accent.opacity(0.12))
+                if let custom {
+                    Image(uiImage: custom)
+                        .renderingMode(.original)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 20, height: 20)
+                } else {
+                    Image(systemName: tabIconStyle == "outline" ? item.outline : item.filled)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(Brand.accent)
+                }
+            }
+            .frame(width: 34, height: 34)
+
+            Text(item.name)
+                .font(.system(size: 14.5, weight: .medium))
+                .foregroundColor(Brand.textPrimary)
+
+            Spacer()
+
+            Button {
+                pickTabIcon(index)
+            } label: {
+                Text(custom == nil ? "选图片" : "更换")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(Brand.accent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(Brand.accent.opacity(0.12)))
+            }
+            .buttonStyle(.plain)
+
+            if custom != nil {
+                Button {
+                    TabBarIconStore.clear(index)
+                    bumpTabBar()
+                    iconRefresh += 1
+                } label: {
+                    Text("重置")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundColor(Brand.textMuted)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+    }
+
+    private func pickTabIcon(_ index: Int) {
+        ImagePickerCoordinator.present { image in
+            guard let image else { return }
+            if TabBarIconStore.save(image, index: index) {
+                bumpTabBar()
+                iconRefresh += 1
+            }
+        }
+    }
+
+    /// 通知外界底栏需要重绘（RootView 监听同一个 key）
+    private func bumpTabBar() {
+        tabBarVersion += 1
     }
 
     private func pickPhoto() {
