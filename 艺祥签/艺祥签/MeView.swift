@@ -25,6 +25,7 @@ struct MeView: View {
     @State private var showAppearance = false
     @State private var showTheme = false
     @State private var showLaunch = false
+    @State private var showThemeSettings = false
     @State private var checking = false
     @State private var cacheText = "—"
     @State private var clearing = false
@@ -61,6 +62,9 @@ struct MeView: View {
             }
         }
         .sheet(isPresented: $showRedeem) { redeemSheet }
+        .sheet(isPresented: $showThemeSettings) {
+            ThemeSettingsView().yxqDetents(large: true)
+        }
         .sheet(isPresented: $showAbout) { aboutSheet }
         .sheet(isPresented: $showAppearance) { appearanceSheet }
         .sheet(isPresented: $showTheme) { themeSheet }
@@ -430,18 +434,11 @@ struct MeView: View {
 
     private var appearanceCard: some View {
         VStack(spacing: 0) {
-            row(icon: "circle.lefthalf.filled", color: Color(hex: 0x6C5CE7),
-                title: "外观模式", value: appearanceLabel, chevron: false) {
-                showAppearance = true
-            }
-            sep
-            row(icon: "paintpalette.fill", color: Brand.cyan,
-                title: "主题颜色", value: AccentTheme.from(accentKey).name, dot: AccentTheme.from(accentKey).color, chevron: false) {
-                showTheme = true
-            }
-            sep
-            row(icon: "photo.fill", color: Brand.orange, title: "启动图设置") {
-                showLaunch = true
+            row(icon: "paintpalette.fill", color: Brand.accent,
+                title: "主题设置",
+                value: "\(appearanceName(appearance)) · \(AccentTheme.from(accentKey).name)",
+                dot: AccentTheme.from(accentKey).color, chevron: true) {
+                showThemeSettings = true
             }
             sep
             row(icon: "trash.fill", color: Brand.textSecond,

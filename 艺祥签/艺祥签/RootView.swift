@@ -12,7 +12,11 @@ struct RootView: View {
     @StateObject private var palette = Palette.shared
     @AppStorage("yxq.appearance") private var appearance = "system"
     @AppStorage("yxq.accent") private var accentKey = "default"
+    @AppStorage("yxq.launch") private var launchKey = "brand"
+    @AppStorage("yxq.surface") private var surface = "standard"
     @AppStorage("yxq.agreement.accepted") private var agreementAccepted = false
+    /// 冷启动时先盖一层启动画面，约 1 秒后淡出
+    @State private var showLaunchCover = true
 
     enum Tab: Hashable {
         case home, source, files, sign, me
@@ -44,10 +48,27 @@ struct RootView: View {
                     .tag(Tab.me)
             }
             .tint(Brand.accent)
+            .environment(\.yxqGlass, surface == "glass")
         }
         .preferredColorScheme(appearance == "light" ? .light : (appearance == "dark" ? .dark : nil))
-        .onAppear { palette.setAccent(accentKey) }
+        .onAppear {
+            palette.setAccent(accentKey)
+            guard showLaunchCover else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                withAnimation(.easeOut(duration: 0.35)) { showLaunchCover = false }
+            }
+        }
         .onChange(of: accentKey) { _ in palette.setAccent(accentKey) }
+        .overlay {
+            if showLaunchCover {
+                LaunchCoverView(style: LaunchStyle(rawValue: launchKey) ?? .brand,
+                                custom: LaunchCoverStore.image())
+                    .ignoresSafeArea()
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
+                    .zIndex(3)
+            }
+        }
         .overlay {
             if let update = state.appUpdate {
                 UpdatePromptView(update: update)
