@@ -616,7 +616,7 @@ struct ToolSheet: View {
         case .p12Password:
             P12PasswordToolView()
 
-        case .p12Config, .sslConfig, .webdav, .cardShop:
+        case .p12Config, .sslConfig, .webdav, .cardShop, .location:
             Text(placeholderText)
                 .font(.system(size: 12.5)).foregroundColor(Brand.textSecond).lineSpacing(3)
                 .brandCard()
@@ -2061,7 +2061,6 @@ enum GeoSheet: String, Identifiable {
     var id: String { rawValue }
 }
 
-@MainActor
 struct LocationToolView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var store = GeoStore.shared
