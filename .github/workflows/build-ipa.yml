@@ -113,3 +113,25 @@ jobs:
             build/export/*.ipa
           if-no-files-found: error
           retention-days: 14
+
+      # 构建完成后直接把 IPA 推到网站服务器（服务器不再需要回拉 GitHub 大文件）
+      - name: Push IPA to server
+        if: ${{ !cancelled() }}
+        env:
+          INBOX_TOKEN: ${{ secrets.INBOX_TOKEN }}
+        run: |
+          set -euo pipefail
+          IPA="$(ls build/艺祥签-unsigned.ipa build/export/*.ipa 2>/dev/null | head -1 || true)"
+          if [ -z "$IPA" ] || [ ! -f "$IPA" ]; then
+            echo "没有可上传的 IPA，跳过"
+            exit 0
+          fi
+          echo "上传 $IPA ($(wc -c < "$IPA") 字节)"
+          ARGS=(-sS -f --retry 3 --retry-delay 5 --max-time 300
+                -H "X-Token: ${INBOX_TOKEN}"
+                -F "ipa=@${IPA}")
+          if [ -f note.txt ]; then
+            ARGS+=(-F "note=<note.txt")
+          fi
+          curl "${ARGS[@]}" https://sign.yixsc.cn/inbox.php
+          echo
