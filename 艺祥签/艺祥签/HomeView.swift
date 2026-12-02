@@ -324,8 +324,7 @@ struct ToolsView: View {
         ToolItem(title: "修改 P12 密码", icon: "key.fill", color: Color(hex: 0xF6A03C), kind: .p12Password),
         ToolItem(title: "P12 签名 MobileConfig", icon: "hand.point.up.left.fill", color: Color(hex: 0xC86BF0), kind: .p12Config),
         ToolItem(title: "SSL 签名 MobileConfig", icon: "lock.shield.fill", color: Color(hex: 0x37D4E0), kind: .sslConfig),
-        ToolItem(title: "WebDAV", icon: "cloud.fill", color: Color(hex: 0x14B8C4), kind: .webdav),
-        ToolItem(title: "开发者", icon: "hammer.fill", color: Color(hex: 0xE8574A), kind: .developer),
+        ToolItem(title: "开发者证书", icon: "hammer.fill", color: Color(hex: 0xE8574A), kind: .developer),
         ToolItem(title: "插件库", icon: "square.grid.2x2.fill", color: Color(hex: 0x3D8BFD), kind: .plugin),
         ToolItem(title: "应用砸壳", icon: "shippingbox.fill", color: Color(hex: 0x34C759), kind: .shell),
         ToolItem(title: "发卡商城（开发中）", icon: "cart.fill", color: Color(hex: 0xF7913C), kind: .cardShop),
@@ -1063,6 +1062,8 @@ private struct UdidToolView: View {
         if value == effectiveUdid.uppercased() {
             result = localResult(for: value)
             querying = false
+            // 顺手把本机序列号/机型补录到服务端，之后任何人查这个 UDID 都能看到
+            Task { await state.syncUdid(value) }
             return
         }
 
@@ -1137,14 +1138,17 @@ private struct UdidToolView: View {
     }
 
     private func remoteResult(for value: String, payload: DeviceLookupPayload) -> UdidQueryResult {
-        let hardware = payload.model ?? ""
-        let marketing = hardware.isEmpty ? "—" : DeviceInfo.modelName(for: hardware)
+        let hardware = (payload.model ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let marketing = hardware.isEmpty
+            ? ((payload.product ?? "").isEmpty ? "—" : DeviceInfo.modelName(for: payload.product ?? ""))
+            : DeviceInfo.modelName(for: hardware)
         let type = hardware.lowercased().hasPrefix("ipad") ? "ipad" : "iphone"
+        let serial = (payload.serial ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let rows = [
             UdidInfoLine("display", "平台", "ios"),
             UdidInfoLine("iphone", "类型", type),
             UdidInfoLine("laptopcomputer", "型号", marketing),
-            UdidInfoLine("number", "序列号", payload.serial ?? "—", mono: true),
+            UdidInfoLine("number", "序列号", serial.isEmpty ? "未上报" : serial, mono: true),
             UdidInfoLine("cpu", "机型标识", hardware.isEmpty ? "—" : hardware, mono: true),
             UdidInfoLine("gear", "系统版本", payload.system ?? "—"),
             UdidInfoLine("number", "UDID", value, mono: true)
@@ -1152,7 +1156,9 @@ private struct UdidToolView: View {
         return UdidQueryResult(
             udid: value,
             sections: [("查询结果", rows)],
-            note: payload.serial == nil ? "该设备登记时没有上报序列号，所以这里显示 —；在本机查询可以读取序列号。" : nil
+            note: serial.isEmpty
+                ? "这台设备还没上传过序列号。序列号由设备本机上报：在这台手机上打开艺祥签并保持登录，系统会自动补录，之后任何时候查这个 UDID 都能看到。"
+                : nil
         )
     }
 

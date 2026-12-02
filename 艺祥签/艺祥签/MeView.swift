@@ -689,15 +689,20 @@ struct MeView: View {
         .yxqDetents(large: true)
     }
 
+    /// 关于页「核心功能」清单
+    /// ⚠️ 维护约定：每发一版只要有新增/下线功能，必须同步改这里，和发布说明一起提交
     private var aboutFeatures: [(icon: String, color: Color, title: String, detail: String)] {
         [
-            ("square.stack.3d.up.fill", Brand.cyan, "软件源", "浏览、搜索应用，输入解锁码后直接下载到应用"),
-            ("checkmark.seal.fill", Brand.green, "本机签名", "导入 p12 与描述文件，本机签名并直接安装"),
-            ("key.fill", Brand.orange, "修改 P12 密码", "选择 p12，输入原密码和新密码后重新导出"),
-            ("iphone.gen3", Brand.cyan, "设备信息", "读取本机 UDID、机型、序列号与完整硬件参数"),
-            ("folder.fill", Color(hex: 0x3D8BFD), "文件管理", "管理 IPA、证书、描述文件和下载任务"),
-            ("shippingbox.fill", Brand.green, "应用砸壳", "从已安装应用提取可执行文件（开发中）"),
-            ("square.grid.2x2.fill", Color(hex: 0x3D8BFD), "插件库", "查看并注入插件（开发中）")
+            ("square.stack.3d.up.fill", Brand.cyan, "软件源", "浏览、搜索应用，输入解锁码解锁后直接下载安装"),
+            ("checkmark.seal.fill", Brand.green, "本机签名", "导入 p12 与描述文件，在手机上完成签名并直接安装"),
+            ("cloud.bolt.fill", Color(hex: 0x2F6BFF), "在线签名", "把 IPA 交给服务端签名，返回可直接安装的安装包"),
+            ("checkmark.shield.fill", Color(hex: 0x3DDC97), "证书管理", "导入与管理证书、描述文件，检测有效期、可签设备数与状态"),
+            ("hammer.fill", Color(hex: 0xE8574A), "开发者证书", "P8 密钥接入 Apple 开发者后台，管理证书、设备、Bundle ID 与描述文件"),
+            ("iphone.gen3", Brand.cyan, "UDID 检测", "查本机或远程 UDID 的机型、序列号、系统版本与硬件参数"),
+            ("paintpalette.fill", Color(hex: 0xB05CF0), "主题与图标包", "浅色/深色/跟随系统三档外观，下载中心可选多套底栏图标包"),
+            ("folder.fill", Color(hex: 0x3D8BFD), "文件管理", "集中管理 IPA、证书、描述文件与下载任务，支持分享与删除"),
+            ("wrench.and.screwdriver.fill", Color(hex: 0xF6A03C), "实用工具", "P12 改密、P12/SSL 签名 MobileConfig、系统信息、资讯、激活管理"),
+            ("square.grid.2x2.fill", Color(hex: 0x3D8BFD), "插件库 / 砸壳", "插件浏览与注入、从已安装应用提取可执行文件（开发中）")
         ]
     }
 

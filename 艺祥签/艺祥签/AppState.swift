@@ -598,7 +598,13 @@ final class AppState: ObservableObject {
         let udid = value.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard !udid.isEmpty, api.token != nil, isRegistered else { return }
         do {
-            let _: [String: String] = try await api.post("/api/v1/device/udid", body: ["udid": udid])
+            let _: [String: String] = try await api.post("/api/v1/device/udid", body: [
+                "udid": udid,
+                "serial": DeviceInfo.serialNumber == "—" ? "" : DeviceInfo.serialNumber,
+                "model": DeviceInfo.hardware,
+                "system": DeviceInfo.system,
+                "product": DeviceInfo.productType,
+            ])
             if user?.udid != udid {
                 user = UserPayload(
                     id: user?.id ?? 0,

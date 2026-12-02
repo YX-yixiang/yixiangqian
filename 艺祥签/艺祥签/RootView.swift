@@ -114,14 +114,13 @@ struct RootView: View {
     // 离线状态在后台静默处理，不再显示顶部离线弹窗
 
     /// 底栏图标：优先用自定义图片，否则用系统图标（实心 / 线框）
+    /// 自定义图在 TabBarIconStore 里已按 27pt 精确栅格化，这里不要再 resizable，
+    /// 否则 tabItem 拿到的尺寸不确定，容易被系统当模板图染成一块灰色。
     @ViewBuilder
     private func tabIcon(_ index: Int, filled: String, outline: String) -> some View {
         if let image = TabBarIconStore.image(index) {
             Image(uiImage: image)
                 .renderingMode(.original)
-                .resizable()
-                .scaledToFit()
-                .frame(width: TabBarIconStore.displaySide, height: TabBarIconStore.displaySide)
         } else {
             Image(systemName: tabIconStyle == "outline" ? outline : filled)
         }

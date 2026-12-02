@@ -465,7 +465,8 @@ enum TabBarIconStore {
     }
 
     /// 底栏图标统一输出的点尺寸（原图是 96px，不缩放会被按 96pt 渲染得很大）
-    static let displaySide: CGFloat = 26
+    /// 图标包多是带底色的贴纸，27pt 比系统图标略大一点，缩到 26 时细节会糊
+    static let displaySide: CGFloat = 27
 
     /// 优先级：单张自定义图 > 当前图标包 > 系统图标
     static func image(_ index: Int) -> UIImage? {
@@ -488,8 +489,9 @@ enum TabBarIconStore {
     private static func sized(_ image: UIImage, side: CGFloat) -> UIImage {
         let format = UIGraphicsImageRendererFormat.default()
         format.opaque = false
+        format.scale = UIScreen.main.scale
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format)
-        return renderer.image { _ in
+        let out = renderer.image { _ in
             let w = image.size.width, h = image.size.height
             guard w > 0, h > 0 else { return }
             let scale = min(side / w, side / h)
@@ -498,6 +500,8 @@ enum TabBarIconStore {
                                   y: (side - size.height) / 2,
                                   width: size.width, height: size.height))
         }
+        // 底栏（UITabBarItem）默认会把图标当模板图染成灰色，必须标记为原始渲染
+        return out.withRenderingMode(.alwaysOriginal)
     }
 
     static func exists(_ index: Int) -> Bool {
