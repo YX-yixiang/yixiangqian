@@ -213,7 +213,7 @@ struct AppDetailView: View {
                               loading: isWorking) {
                     start()
                 }
-                Text("使用「\(selectedCert?.name ?? "证书")」重新签名后分发；签名次数将从账号额度中扣除。")
+                Text("使用「\(selectedCert?.name ?? "证书")」重新签名后分发。")
                     .font(.system(size: 11))
                     .foregroundColor(Brand.textMuted)
                     .multilineTextAlignment(.center)

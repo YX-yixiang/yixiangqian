@@ -18,8 +18,6 @@ struct ServerConfig: Decodable {
     let siteUrl: String?
     let apiBase: String?
     let about: String?
-    let trialQuota: Int?
-    let trialDays: Int?
     let allowSource: Int?
     let uploadLimitMb: Int?
     let zsignReady: Bool?
@@ -56,13 +54,8 @@ struct UserPayload: Decodable {
     let nickname: String
     let udid: String?
     let device: String?
-    let quotaLeft: Int?
-    let quotaTotal: Int?
-    let quotaUsed: Int?
     let vipExpireAt: String?
     let vip: Bool?
-    let trialExpireAt: String?
-    let trialExpired: Bool?
     let certCount: Int?
     let signedCount: Int?
     let createdAt: String?
@@ -74,18 +67,6 @@ struct UserPayload: Decodable {
 struct RegisterResult: Decodable {
     let token: String
     let user: UserPayload
-}
-
-struct RedeemResult: Decodable {
-    let quota: Int?
-    let days: Int?
-    let quotaLeft: Int?
-    let quotaTotal: Int?
-    let quotaUsed: Int?
-    let vipExpireAt: String?
-    let vip: Bool?
-    let trialExpireAt: String?
-    let trialExpired: Bool?
 }
 
 // MARK: - 证书

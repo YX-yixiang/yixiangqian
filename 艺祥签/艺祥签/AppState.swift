@@ -611,13 +611,8 @@ final class AppState: ObservableObject {
                     nickname: user?.nickname ?? "",
                     udid: udid,
                     device: user?.device,
-                    quotaLeft: user?.quotaLeft,
-                    quotaTotal: user?.quotaTotal,
-                    quotaUsed: user?.quotaUsed,
                     vipExpireAt: user?.vipExpireAt,
                     vip: user?.vip,
-                    trialExpireAt: user?.trialExpireAt,
-                    trialExpired: user?.trialExpired,
                     certCount: user?.certCount,
                     signedCount: user?.signedCount,
                     createdAt: user?.createdAt,
@@ -767,14 +762,6 @@ final class AppState: ObservableObject {
         }
     }
 
-    // MARK: - 卡密
-
-    func redeem(code: String) async throws -> RedeemResult {
-        let res: RedeemResult = try await api.post("/api/v1/card/redeem", body: ["code": code])
-        await refreshMe()
-        return res
-    }
-
     // MARK: - UDID
 
     func fetchUDID() async -> UDIDResult? {
@@ -785,9 +772,7 @@ final class AppState: ObservableObject {
                 user = UserPayload(
                     id: user?.id ?? 0, nickname: user?.nickname ?? "",
                     udid: udid, device: user?.device,
-                    quotaLeft: user?.quotaLeft, quotaTotal: user?.quotaTotal, quotaUsed: user?.quotaUsed,
                     vipExpireAt: user?.vipExpireAt, vip: user?.vip,
-                    trialExpireAt: user?.trialExpireAt, trialExpired: user?.trialExpired,
                     certCount: user?.certCount, signedCount: user?.signedCount, createdAt: user?.createdAt,
                     username: user?.username, qqEmail: user?.qqEmail, registered: user?.registered)
             }
@@ -1065,11 +1050,6 @@ final class RepoSourceStore: ObservableObject {
 func shortDate(_ raw: String?) -> String {
     guard let raw, raw.count >= 16 else { return raw ?? "—" }
     return String(raw.prefix(16))
-}
-
-func quotaText(_ left: Int?) -> String {
-    guard let left else { return "—" }
-    return left < 0 ? "不限" : "\(left) 次"
 }
 
 func nowText() -> String {

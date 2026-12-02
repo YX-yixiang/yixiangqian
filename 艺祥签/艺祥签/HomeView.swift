@@ -72,26 +72,6 @@ struct HomeView: View {
                     .foregroundColor(Brand.textMuted)
             }
             Spacer()
-            if let user = state.user {
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text("剩余次数")
-                        .font(.system(size: 10))
-                        .foregroundColor(Brand.textMuted)
-                    Text(quotaText(user.quotaLeft))
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor((user.quotaLeft ?? 0) == 0 ? Brand.orange : Brand.cyan)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Brand.cardLight)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .stroke(Brand.stroke, lineWidth: 1)
-                        )
-                )
-            }
         }
     }
 
@@ -325,7 +305,7 @@ struct ToolsView: View {
     // MARK: 工具定义
 
     static let tools: [ToolItem] = [
-        ToolItem(title: "激活管理", icon: "rosette", color: Color(hex: 0xF2C14E), kind: .activation),
+        ToolItem(title: "账户信息", icon: "person.crop.circle", color: Color(hex: 0xF2C14E), kind: .activation),
         ToolItem(title: "资讯信息", icon: "megaphone.fill", color: Color(hex: 0xFF8A4C), kind: .news),
         ToolItem(title: "UDID 检测", icon: "number.circle.fill", color: Color(hex: 0x2F6BFF), kind: .udid),
         ToolItem(title: "系统信息", icon: "info.circle.fill", color: Color(hex: 0xB05CF0), kind: .system),
@@ -441,10 +421,7 @@ struct ToolSheet: View {
         case .activation, .account:
             VStack(alignment: .leading, spacing: 10) {
                 InfoRow(label: "昵称", value: state.user?.nickname ?? "—")
-                InfoRow(label: "剩余次数", value: quotaText(state.user?.quotaLeft))
-                InfoRow(label: "已用次数", value: "\(state.user?.quotaUsed ?? 0) 次")
                 InfoRow(label: "会员到期", value: state.user?.vipExpireAt ?? "—")
-                InfoRow(label: "试用到期", value: state.user?.trialExpireAt ?? "—")
                 InfoRow(label: "设备", value: state.user?.udid ?? "未获取", mono: true)
                 InfoRow(label: "服务器", value: AppEnv.apiBaseURL.absoluteString, mono: true)
             }

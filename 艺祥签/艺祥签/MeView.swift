@@ -20,7 +20,6 @@ struct MeView: View {
     @State private var showCert = false
     @State private var manualUdid = ""
 
-    @State private var showRedeem = false
     @State private var showAbout = false
     @State private var showAppearance = false
     @State private var showTheme = false
@@ -62,7 +61,6 @@ struct MeView: View {
                 }
             }
         }
-        .sheet(isPresented: $showRedeem) { redeemSheet }
         .sheet(isPresented: $showThemeSettings) {
             ThemeSettingsView().yxqDetents(large: true)
         }
@@ -567,68 +565,6 @@ struct MeView: View {
         }
     }
 
-    // MARK: - 兑换
-
-    private var redeemSheet: some View {
-        AppNavigation {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("输入后台生成的激活码，可增加签名次数或会员时长。")
-                    .font(.system(size: 12))
-                    .foregroundColor(Brand.textMuted)
-                TextField("YX-XXXX-XXXX", text: $code)
-                    .font(.system(size: 15, design: .monospaced))
-                    .textInputAutocapitalization(.characters)
-                    .autocorrectionDisabled()
-                    .padding(14)
-                    .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(Brand.cardLight)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .stroke(Brand.stroke, lineWidth: 1)
-                            )
-                    )
-                PrimaryButton(title: "立即激活", systemImage: "checkmark.circle.fill",
-                              enabled: code.count >= 6, loading: redeeming) {
-                    redeem()
-                }
-                Spacer()
-            }
-            .padding(20)
-            .background(Brand.bgGradient.ignoresSafeArea())
-            .navigationTitle("兑换")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("关闭") { showRedeem = false }.foregroundColor(Brand.cyan)
-                }
-            }
-        }
-        .yxqDetents(height: 330)
-    }
-
-    @State private var code = ""
-    @State private var redeeming = false
-
-    private func redeem() {
-        guard code.count >= 6 else { return }
-        redeeming = true
-        Task {
-            do {
-                let res = try await state.redeem(code: code.trimmingCharacters(in: .whitespaces))
-                let text = res.days != nil && res.days! > 0
-                    ? "激活成功：\(res.quota ?? 0) 次 + \(res.days!) 天会员"
-                    : "激活成功：增加 \(res.quota ?? 0) 次"
-                state.showToast(.init(text: text, isError: false))
-                code = ""
-                showRedeem = false
-            } catch {
-                state.show(error)
-            }
-            redeeming = false
-        }
-    }
-
     // MARK: - 各弹窗
 
     private var aboutSheet: some View {
@@ -710,7 +646,7 @@ struct MeView: View {
             ("iphone.gen3", Brand.cyan, "UDID 检测", "查本机或远程 UDID 的机型、序列号、系统版本与硬件参数"),
             ("paintpalette.fill", Color(hex: 0xB05CF0), "主题与图标包", "浅色/深色/跟随系统三档外观，下载中心可选多套底栏图标包"),
             ("folder.fill", Color(hex: 0x3D8BFD), "文件管理", "集中管理 IPA、证书、描述文件与下载任务，支持分享与删除"),
-            ("wrench.and.screwdriver.fill", Color(hex: 0xF6A03C), "实用工具", "P12 改密、P12/SSL 签名 MobileConfig、系统信息、资讯、激活管理"),
+            ("wrench.and.screwdriver.fill", Color(hex: 0xF6A03C), "实用工具", "P12 改密、P12/SSL 签名 MobileConfig、系统信息、资讯、账户信息"),
             ("square.grid.2x2.fill", Color(hex: 0x3D8BFD), "插件库 / 砸壳", "插件浏览与注入、从已安装应用提取可执行文件（开发中）")
         ]
     }
