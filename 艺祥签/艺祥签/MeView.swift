@@ -962,38 +962,16 @@ struct SettingsSheet: View {
         AppNavigation {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    SectionCard(title: "服务端地址") {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text("地址由服务端后台统一配置，App 内不可修改。后台改完后，App 下次联网会自动切换。")
-                                .font(.system(size: 11))
-                                .foregroundColor(Brand.textMuted)
-                                .lineSpacing(3)
-                            Text(AppEnv.apiBaseURL.absoluteString)
-                                .font(.system(size: 12.5, design: .monospaced))
-                                .foregroundColor(Brand.textPrimary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(12)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .fill(Brand.cardLight)
-                                )
-                        }
-                    }
-
-                    SectionCard(title: "签名引擎") {
+                    SectionCard(title: "连接状态") {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 8) {
                                 Circle()
-                                    .fill(state.config?.zsignReady == true ? Brand.green : Brand.orange)
+                                    .fill(state.isOffline ? Brand.orange : Brand.green)
                                     .frame(width: 8, height: 8)
-                                Text(state.config?.zsignReady == true
-                                     ? "服务器 zsign 就绪"
-                                     : "服务器尚未安装 / 未找到 zsign，签名会失败")
+                                Text(state.isOffline ? "离线，当前使用本地缓存" : "在线，服务正常")
                                     .font(.system(size: 12))
                                     .foregroundColor(Brand.textSecond)
                             }
-                            InfoRow(label: "服务器连通", value: state.isOffline ? "离线（用本地缓存）" : "正常")
-                            InfoRow(label: "当前地址", value: AppEnv.apiBaseURL.absoluteString, mono: true)
                         }
                     }
 

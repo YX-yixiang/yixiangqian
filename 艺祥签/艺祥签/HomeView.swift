@@ -422,7 +422,6 @@ struct ToolSheet: View {
             VStack(alignment: .leading, spacing: 10) {
                 InfoRow(label: "昵称", value: state.user?.nickname ?? "—")
                 InfoRow(label: "设备", value: state.user?.udid ?? "未获取", mono: true)
-                InfoRow(label: "服务器", value: AppEnv.apiBaseURL.absoluteString, mono: true)
             }
             .brandCard()
 
