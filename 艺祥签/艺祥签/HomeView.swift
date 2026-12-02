@@ -316,7 +316,7 @@ struct ToolsView: View {
         ToolItem(title: "开发者证书", icon: "hammer.fill", color: Color(hex: 0xE8574A), kind: .developer),
         ToolItem(title: "插件库", icon: "puzzlepiece.extension.fill", color: Color(hex: 0x3D8BFD), kind: .plugin),
         ToolItem(title: "应用砸壳", icon: "shippingbox.fill", color: Color(hex: 0x34C759), kind: .shell),
-        ToolItem(title: "发卡商城（开发中）", icon: "cart.fill", color: Color(hex: 0xF7913C), kind: .cardShop),
+        ToolItem(title: "发卡商城", icon: "cart.fill", color: Color(hex: 0xF7913C), kind: .cardShop),
     ]
 }
 
@@ -584,7 +584,13 @@ struct ToolSheet: View {
         case .p12Password:
             P12PasswordToolView()
 
-        case .p12Config, .sslConfig, .webdav, .cardShop:
+        case .p12Config:
+            P12MobileConfigToolView()
+
+        case .cardShop:
+            CardShopView()
+
+        case .sslConfig, .webdav:
             Text(placeholderText)
                 .font(.system(size: 12.5)).foregroundColor(Brand.textSecond).lineSpacing(3)
                 .brandCard()
@@ -2749,3 +2755,717 @@ struct DevFormSheet: View {
 
 
 
+
+// MARK: - P12 签名 MobileConfig
+
+private struct P12MobileConfigToolView: View {
+    @EnvironmentObject private var state: AppState
+
+    @State private var configURL: URL?
+    @State private var configName = "未选择"
+    @State private var p12URL: URL?
+    @State private var p12Name = "未选择"
+    @State private var password = ""
+    @State private var busy = false
+    @State private var signedURL: URL?
+    @State private var showShare = false
+
+    private var configType: UTType {
+        UTType(filenameExtension: "mobileconfig") ?? UTType(filenameExtension: "mobileprovision") ?? .data
+    }
+
+    private var p12Type: UTType {
+        UTType(filenameExtension: "p12") ?? .data
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("用 p12 证书给 .mobileconfig 描述文件做 PKCS#7 签名。签名后文件可以被证书链校验，适合企业分发和自定义配置。")
+                    .font(.system(size: 12.5))
+                    .foregroundColor(Brand.textSecond)
+                    .lineSpacing(3)
+
+                fileRow(icon: "doc.text.fill", color: Brand.cyan, title: "描述文件", value: configName, picked: configURL != nil) {
+                    FilePickerCoordinator.present([configType]) { url in
+                        guard let url else { return }
+                        stage(url, ext: "mobileconfig") { local in
+                            configURL = local
+                            configName = url.lastPathComponent
+                            signedURL = nil
+                        }
+                    }
+                }
+
+                fileRow(icon: "key.fill", color: Brand.orange, title: "P12 证书", value: p12Name, picked: p12URL != nil) {
+                    FilePickerCoordinator.present([p12Type]) { url in
+                        guard let url else { return }
+                        stage(url, ext: "p12") { local in
+                            p12URL = local
+                            p12Name = url.lastPathComponent
+                            signedURL = nil
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("P12 密码").font(.system(size: 12.5)).foregroundColor(Brand.textSecond)
+                    SecureField("导出 p12 时设置的密码", text: $password)
+                        .textContentType(.password)
+                        .padding(12)
+                        .background(fieldBackground)
+                }
+
+                PrimaryButton(
+                    title: busy ? "正在签名…" : "签名描述文件",
+                    systemImage: "signature",
+                    enabled: configURL != nil && p12URL != nil && !password.isEmpty && !busy,
+                    loading: busy
+                ) {
+                    startSign()
+                }
+
+                Text("签名在服务端用 openssl 完成：文件通过 HTTPS 上传到你自己的服务器，签完立即删除临时文件，不留存 p12。")
+                    .font(.system(size: 11))
+                    .foregroundColor(Brand.textMuted)
+                    .lineSpacing(2)
+            }
+            .brandCard(padding: 16)
+
+            if let signedURL {
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .foregroundColor(Brand.green)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("签名完成")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(Brand.textPrimary)
+                        Text(signedURL.lastPathComponent)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(Brand.textMuted)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Button("分享 / 安装") { showShare = true }
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(Brand.cyan)
+                }
+                .padding(12)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Brand.green.opacity(0.08))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Brand.green.opacity(0.25), lineWidth: 1))
+                )
+
+                Text("分享面板里选「存储到文件」，再到「文件」App 里点这个描述文件即可安装。")
+                    .font(.system(size: 11))
+                    .foregroundColor(Brand.textMuted)
+            }
+        }
+        .sheet(isPresented: $showShare) {
+            if let signedURL {
+                ActivitySheet(items: [signedURL])
+            }
+        }
+    }
+
+    private var fieldBackground: some View {
+        RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .fill(Brand.cardLight)
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Brand.stroke, lineWidth: 1))
+    }
+
+    private func fileRow(icon: String, color: Color, title: String, value: String, picked: Bool, tap: @escaping () -> Void) -> some View {
+        Button(action: tap) {
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(color)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(Brand.textPrimary)
+                    Text(value)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundColor(Brand.textMuted)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Text(picked ? "重新选择" : "选择文件")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(color)
+            }
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Brand.card)
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Brand.stroke, lineWidth: 1))
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func stage(_ url: URL, ext: String, done: @escaping (URL) -> Void) {
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        let dst = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mc-\(UUID().uuidString).\(ext)")
+        try? FileManager.default.removeItem(at: dst)
+        do {
+            try FileManager.default.copyItem(at: url, to: dst)
+            done(dst)
+            state.showToast(.init(text: "已选择 \(url.lastPathComponent)", isError: false))
+        } catch {
+            state.showToast(.init(text: "选择文件失败：\(error.localizedDescription)", isError: true))
+        }
+    }
+
+    private func startSign() {
+        guard let configURL, let p12URL else { return }
+        guard state.isRegistered else {
+            state.requestAuth(reason: "签名描述文件前必须先注册账号", action: "p12Config")
+            return
+        }
+        busy = true
+        let pwd = password
+        Task {
+            do {
+                let output = try await APIClient.shared.signMobileConfig(configURL: configURL, p12URL: p12URL, password: pwd)
+                await MainActor.run {
+                    busy = false
+                    signedURL = output
+                    state.showToast(.init(text: "描述文件已签名", isError: false))
+                }
+            } catch {
+                await MainActor.run {
+                    busy = false
+                    state.showToast(.init(text: error.localizedDescription, isError: true))
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 发卡商城
+
+struct CardShopView: View {
+    @EnvironmentObject private var state: AppState
+
+    @State private var payload: ShopListPayload?
+    @State private var loading = false
+    @State private var buying: ShopProduct?
+    @State private var showOrders = false
+    @State private var contact = ""
+    @State private var placing = false
+    @State private var placed: ShopOrder?
+    @State private var payNote = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("发卡商城")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(Brand.textPrimary)
+                    Text("解锁码 · 证书 · 自动发货")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(Brand.textMuted)
+                }
+                Spacer()
+                Button {
+                    showOrders = true
+                } label: {
+                    Text("我的订单")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(Brand.cyan)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Capsule().fill(Brand.cyan.opacity(0.14)))
+                }
+                .buttonStyle(.plain)
+            }
+            .brandCard(padding: 14)
+
+            if let notice = payload?.notice, !notice.isEmpty {
+                Text(notice)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(Brand.orange)
+                    .lineSpacing(3)
+                    .brandCard(padding: 12)
+            }
+
+            if loading && payload == nil {
+                HStack(spacing: 8) {
+                    ProgressView().tint(Brand.cyan)
+                    Text("正在加载商品…")
+                        .font(.system(size: 12.5))
+                        .foregroundColor(Brand.textMuted)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 22)
+            } else if let list = payload?.list, !list.isEmpty {
+                ForEach(list) { p in
+                    productCard(p)
+                }
+            } else {
+                VStack(spacing: 8) {
+                    Image(systemName: "cart")
+                        .font(.system(size: 26, weight: .light))
+                        .foregroundColor(Brand.textMuted)
+                    Text("商城还没上架商品，请稍后再来")
+                        .font(.system(size: 12.5))
+                        .foregroundColor(Brand.textMuted)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 26)
+                .brandCard()
+            }
+
+            Button {
+                Task { await load() }
+            } label: {
+                Text("刷新商品")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundColor(Brand.textSecond)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Brand.cardLight))
+            }
+            .buttonStyle(.plain)
+        }
+        .task { await load() }
+        .sheet(item: $buying) { p in
+            buySheet(p)
+        }
+        .sheet(isPresented: $showOrders) {
+            ShopOrdersView()
+                .environmentObject(state)
+        }
+    }
+
+    private func productCard(_ p: ShopProduct) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill((p.type == "cert" ? Brand.green : Brand.orange).opacity(0.14))
+                    Image(systemName: p.type == "cert" ? "checkmark.seal.fill" : "key.fill")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundColor(p.type == "cert" ? Brand.green : Brand.orange)
+                }
+                .frame(width: 42, height: 42)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(p.name)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(Brand.textPrimary)
+                            .lineLimit(1)
+                        if let badge = p.badge, !badge.isEmpty {
+                            Text(badge)
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Brand.red))
+                        }
+                    }
+                    Text(p.typeName ?? "")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(Brand.textMuted)
+                    if let d = p.description, !d.isEmpty {
+                        Text(d)
+                            .font(.system(size: 11.5))
+                            .foregroundColor(Brand.textSecond)
+                            .lineSpacing(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+
+            HStack(alignment: .center, spacing: 8) {
+                Text(p.priceText ?? "—")
+                    .font(.system(size: 17, weight: .bold))
+                    .foregroundColor(Brand.red)
+                if let days = p.days, days > 0 {
+                    Text("\(days) 天")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(Brand.textMuted)
+                }
+                Text(stockText(p))
+                    .font(.system(size: 10.5))
+                    .foregroundColor(Brand.textMuted)
+                Spacer()
+                Button {
+                    if !state.isRegistered {
+                        state.requestAuth(reason: "下单前请先注册账号", action: "cardShop")
+                        return
+                    }
+                    contact = state.user?.qqEmail ?? ""
+                    placed = nil
+                    buying = p
+                } label: {
+                    Text(p.soldOut == true ? "已售罄" : "立即购买")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(Capsule().fill(p.soldOut == true ? Brand.textMuted : Brand.cyan))
+                }
+                .buttonStyle(.plain)
+                .disabled(p.soldOut == true)
+            }
+        }
+        .brandCard(padding: 14)
+    }
+
+    private func stockText(_ p: ShopProduct) -> String {
+        if p.soldOut == true { return "无货" }
+        if p.unlimited == true { return "库存充足" }
+        return "剩 \(p.stock ?? 0) 件"
+    }
+
+    private func buySheet(_ p: ShopProduct) -> some View {
+        AppNavigation {
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(p.name)
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundColor(Brand.textPrimary)
+                            Text("\(p.typeName ?? "") · \(p.priceText ?? "")")
+                                .font(.system(size: 12))
+                                .foregroundColor(Brand.textMuted)
+                        }
+                        Spacer()
+                    }
+                    .brandCard()
+
+                    if let placed {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "checkmark.circle.fill").foregroundColor(Brand.green)
+                                Text("下单成功")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundColor(Brand.textPrimary)
+                            }
+                            Text("订单号 \(placed.orderNo)")
+                                .font(.system(size: 13, design: .monospaced))
+                                .foregroundColor(Brand.textPrimary)
+                            Text(payNote.isEmpty ? "请联系客服付款，付款后由管理员发货。" : payNote)
+                                .font(.system(size: 12.5))
+                                .foregroundColor(Brand.textSecond)
+                                .lineSpacing(3)
+                                .fixedSize(horizontal: false, vertical: true)
+                            HStack(spacing: 10) {
+                                Button {
+                                    UIPasteboard.general.string = placed.orderNo
+                                    state.showToast(.init(text: "订单号已复制", isError: false))
+                                } label: {
+                                    Text("复制订单号")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundColor(Brand.cyan)
+                                        .padding(.horizontal, 12).padding(.vertical, 7)
+                                        .background(Capsule().fill(Brand.cyan.opacity(0.14)))
+                                }
+                                .buttonStyle(.plain)
+                                if let c = payload?.contact, !c.isEmpty {
+                                    Button {
+                                        UIPasteboard.general.string = c
+                                        state.showToast(.init(text: "客服联系方式已复制", isError: false))
+                                    } label: {
+                                        Text("复制客服")
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundColor(Brand.orange)
+                                            .padding(.horizontal, 12).padding(.vertical, 7)
+                                            .background(Capsule().fill(Brand.orange.opacity(0.14)))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        .brandCard(padding: 16)
+                        Text("发货后可在「我的订单」里查看解锁码或证书信息。")
+                            .font(.system(size: 11))
+                            .foregroundColor(Brand.textMuted)
+                    } else {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("联系方式（QQ / 微信）")
+                                .font(.system(size: 12.5))
+                                .foregroundColor(Brand.textSecond)
+                            TextField("方便客服联系你", text: $contact)
+                                .padding(12)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(Brand.cardLight)
+                                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Brand.stroke, lineWidth: 1))
+                                )
+                                .textInputAutocapitalization(.never)
+                                .disableAutocorrection(true)
+                            if let udid = state.user?.udid, !udid.isEmpty {
+                                Text("设备 UDID：\(udid)")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(Brand.textMuted)
+                                    .lineLimit(1)
+                            } else if p.type == "cert" {
+                                Text("购买证书需要先获取本机 UDID，请到「我的」获取。")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(Brand.orange)
+                            }
+                            Text(payNote.isEmpty ? "下单后请联系客服付款，付款后由管理员确认发货。" : payNote)
+                                .font(.system(size: 11.5))
+                                .foregroundColor(Brand.textMuted)
+                                .lineSpacing(3)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .brandCard(padding: 16)
+
+                        PrimaryButton(
+                            title: placing ? "正在下单…" : "确认下单",
+                            systemImage: "cart.fill",
+                            enabled: !placing && !contact.trimmingCharacters(in: .whitespaces).isEmpty,
+                            loading: placing
+                        ) {
+                            place(p)
+                        }
+                    }
+                }
+                .padding(18)
+            }
+            .background(Brand.bgGradient.ignoresSafeArea())
+            .navigationTitle("购买")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { buying = nil }.foregroundColor(Brand.cyan)
+                }
+            }
+        }
+    }
+
+    private func load() async {
+        loading = true
+        do {
+            let p: ShopListPayload = try await APIClient.shared.get("/api/v1/shop/list")
+            payload = p
+            payNote = p.payNote ?? ""
+        } catch {
+            if payload == nil {
+                state.showToast(.init(text: error.localizedDescription, isError: true))
+            }
+        }
+        loading = false
+    }
+
+    private func place(_ p: ShopProduct) {
+        let body: [String: Any] = [
+            "product_id": p.id,
+            "contact": contact.trimmingCharacters(in: .whitespaces),
+        ]
+        placing = true
+        Task {
+            do {
+                let r: ShopOrderResult = try await APIClient.shared.post("/api/v1/shop/order", body: body)
+                await MainActor.run {
+                    placing = false
+                    placed = r.order
+                    payNote = r.payNote ?? payNote
+                    state.showToast(.init(text: "下单成功，请联系客服付款", isError: false))
+                }
+            } catch {
+                await MainActor.run {
+                    placing = false
+                    state.showToast(.init(text: error.localizedDescription, isError: true))
+                }
+            }
+        }
+    }
+}
+
+struct ShopOrdersView: View {
+    @EnvironmentObject private var state: AppState
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var orders: [ShopOrder] = []
+    @State private var loading = false
+    @State private var payNote = ""
+    @State private var contact = ""
+
+    var body: some View {
+        AppNavigation {
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 12) {
+                    if loading && orders.isEmpty {
+                        HStack(spacing: 8) {
+                            ProgressView().tint(Brand.cyan)
+                            Text("正在加载订单…")
+                                .font(.system(size: 12.5))
+                                .foregroundColor(Brand.textMuted)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 24)
+                    } else if orders.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "doc.text")
+                                .font(.system(size: 26, weight: .light))
+                                .foregroundColor(Brand.textMuted)
+                            Text("还没有订单")
+                                .font(.system(size: 12.5))
+                                .foregroundColor(Brand.textMuted)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 30)
+                        .brandCard()
+                    } else {
+                        ForEach(orders) { o in
+                            orderCard(o)
+                        }
+                    }
+
+                    if !payNote.isEmpty {
+                        Text(payNote)
+                            .font(.system(size: 11.5))
+                            .foregroundColor(Brand.textMuted)
+                            .lineSpacing(3)
+                    }
+                }
+                .padding(18)
+            }
+            .background(Brand.bgGradient.ignoresSafeArea())
+            .navigationTitle("我的订单")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        Task { await load() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise").foregroundColor(Brand.textMuted)
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { dismiss() }.foregroundColor(Brand.cyan)
+                }
+            }
+        }
+        .task { await load() }
+    }
+
+    private func orderCard(_ o: ShopOrder) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(o.productName)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(Brand.textPrimary)
+                    .lineLimit(1)
+                Spacer()
+                Text(o.statusName ?? "—")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(statusColor(o))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(statusColor(o).opacity(0.14)))
+            }
+            Text("订单号 \(o.orderNo) · \(o.priceText ?? "")")
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundColor(Brand.textMuted)
+            if let d = o.createdAt, !d.isEmpty {
+                Text(shortDate(d))
+                    .font(.system(size: 10.5))
+                    .foregroundColor(Brand.textMuted)
+            }
+
+            if let secret = o.secret, !secret.isEmpty {
+                HStack(spacing: 8) {
+                    Text(secret)
+                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                        .foregroundColor(Brand.green)
+                        .lineLimit(1)
+                    Spacer()
+                    Button {
+                        UIPasteboard.general.string = secret
+                        state.showToast(.init(text: "已复制", isError: false))
+                    } label: {
+                        Text("复制")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(Brand.cyan)
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(Capsule().fill(Brand.cyan.opacity(0.14)))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Brand.green.opacity(0.08)))
+            }
+
+            if o.isPending {
+                HStack(spacing: 10) {
+                    if !contact.isEmpty {
+                        Button {
+                            UIPasteboard.general.string = contact
+                            state.showToast(.init(text: "客服联系方式已复制", isError: false))
+                        } label: {
+                            Text("复制客服")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(Brand.orange)
+                                .padding(.horizontal, 10).padding(.vertical, 5)
+                                .background(Capsule().fill(Brand.orange.opacity(0.14)))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Button {
+                        cancel(o)
+                    } label: {
+                        Text("取消订单")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(Brand.textSecond)
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(Capsule().fill(Brand.cardLight))
+                    }
+                    .buttonStyle(.plain)
+                    Spacer()
+                }
+            }
+        }
+        .brandCard(padding: 14)
+    }
+
+    private func statusColor(_ o: ShopOrder) -> Color {
+        switch o.status ?? "" {
+        case "delivered": return Brand.green
+        case "paid": return Brand.cyan
+        case "canceled": return Brand.textMuted
+        default: return Brand.orange
+        }
+    }
+
+    private func load() async {
+        loading = true
+        do {
+            let p: ShopOrdersPayload = try await APIClient.shared.get("/api/v1/shop/orders")
+            orders = p.list
+            payNote = p.payNote ?? ""
+            contact = p.contact ?? ""
+        } catch {
+            state.showToast(.init(text: error.localizedDescription, isError: true))
+        }
+        loading = false
+    }
+
+    private func cancel(_ o: ShopOrder) {
+        Task {
+            do {
+                let _: [String: Bool] = try await APIClient.shared.post("/api/v1/shop/order/cancel", body: ["order_no": o.orderNo])
+                await MainActor.run {
+                    state.showToast(.init(text: "订单已取消", isError: false))
+                }
+                await load()
+            } catch {
+                await MainActor.run {
+                    state.showToast(.init(text: error.localizedDescription, isError: true))
+                }
+            }
+        }
+    }
+}

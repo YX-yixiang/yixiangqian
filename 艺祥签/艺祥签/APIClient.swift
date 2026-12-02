@@ -322,6 +322,54 @@ final class APIClient {
         return output
     }
 
+    // MARK: - P12 签名 MobileConfig
+
+    /// 用 p12（证书 + 私钥）给 .mobileconfig 描述文件做 PKCS#7 签名，返回签名后的本地文件。
+    /// iOS 端没有 CMS 签名 API，这一步走服务端 openssl，临时文件签完即删。
+    func signMobileConfig(configURL: URL, p12URL: URL, password: String) async throws -> URL {
+        let configData = try Data(contentsOf: configURL)
+        let p12Data = try Data(contentsOf: p12URL)
+        let boundary = "----YXQMC\(UUID().uuidString)"
+        var body = Data()
+
+        func append(_ text: String) {
+            if let data = text.data(using: .utf8) {
+                body.append(data)
+            }
+        }
+
+        append("--\(boundary)\r\n")
+        append("Content-Disposition: form-data; name=\"password\"\r\n\r\n")
+        append(password)
+        append("\r\n")
+        append("--\(boundary)\r\n")
+        append("Content-Disposition: form-data; name=\"config\"; filename=\"\(configURL.lastPathComponent)\"\r\n")
+        append("Content-Type: application/x-apple-aspen-config\r\n\r\n")
+        body.append(configData)
+        append("\r\n")
+        append("--\(boundary)\r\n")
+        append("Content-Disposition: form-data; name=\"p12\"; filename=\"\(p12URL.lastPathComponent)\"\r\n")
+        append("Content-Type: application/x-pkcs12\r\n\r\n")
+        body.append(p12Data)
+        append("\r\n--\(boundary)--\r\n")
+
+        var req = try makeRequest("/api/v1/p12/sign-mobileconfig", method: "POST", query: nil)
+        req.timeoutInterval = 180
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        req.httpBody = body
+
+        let (data, _) = try await URLSession.shared.data(for: req)
+        let value: MobileConfigSignResult = try decode(MobileConfigSignResult.self, data: data)
+        guard let bytes = Data(base64Encoded: value.data), !bytes.isEmpty else {
+            throw APIError.server("服务器没有返回签名后的描述文件")
+        }
+        let name = value.filename.isEmpty ? "profile-signed.mobileconfig" : value.filename
+        let output = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        try? FileManager.default.removeItem(at: output)
+        try bytes.write(to: output, options: .atomic)
+        return output
+    }
+
     // MARK: - 从已上传 IPA 提取插件
 
     func extractPlugins(uploadId: String) async throws -> PluginExtractResult {

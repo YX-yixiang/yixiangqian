@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.2.31</string>
+	<string>1.3.0</string>
 	<key>CFBundleVersion</key>
-	<string>68</string>
+	<string>69</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>MinimumOSVersion</key>
@@ -61,7 +61,12 @@
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>从相册选择启动画面时读取你挑选的图片</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>保存二维码或签名结果截图到相册</string>
+	<string>保存公众号二维码或签名结果截图到相册</string>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>weixin</string>
+		<string>weixinULAPI</string>
+	</array>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>

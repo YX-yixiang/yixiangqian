@@ -27,6 +27,9 @@ struct ServerConfig: Decodable {
     let socialQq: String?
     let socialTg: String?
     let socialWechat: String?
+    /// 公众号名称与二维码，用于「关注公众号」弹窗的「去关注」
+    let wechatMpName: String?
+    let wechatMpQr: String?
     let socialReward: String?
     let onlineSignUrl: String?
 }
@@ -642,4 +645,67 @@ struct AppUpdate: Decodable, Identifiable {
         if raw.isEmpty { return nil }
         return URL(string: raw)
     }
+}
+
+// MARK: - 发卡商城
+
+struct ShopProduct: Decodable, Identifiable {
+    let id: Int
+    let name: String
+    let type: String?
+    let typeName: String?
+    let price: Double?
+    let priceText: String?
+    let days: Int?
+    let stock: Int?
+    let unlimited: Bool?
+    let soldOut: Bool?
+    let icon: String?
+    let badge: String?
+    let description: String?
+}
+
+struct ShopListPayload: Decodable {
+    let list: [ShopProduct]
+    let payNote: String?
+    let contact: String?
+    let notice: String?
+}
+
+struct ShopOrder: Decodable, Identifiable {
+    let orderNo: String
+    let productName: String
+    let productType: String?
+    let typeName: String?
+    let price: Double?
+    let priceText: String?
+    let status: String?
+    let statusName: String?
+    let secret: String?
+    let udid: String?
+    let createdAt: String?
+
+    var id: String { orderNo }
+    var isPending: Bool { (status ?? "") == "pending" }
+    var isDelivered: Bool { (status ?? "") == "delivered" }
+}
+
+struct ShopOrdersPayload: Decodable {
+    let list: [ShopOrder]
+    let payNote: String?
+    let contact: String?
+}
+
+struct ShopOrderResult: Decodable {
+    let order: ShopOrder?
+    let payNote: String?
+    let contact: String?
+}
+
+// MARK: - P12 签名 MobileConfig
+
+struct MobileConfigSignResult: Decodable {
+    let filename: String
+    let size: Int?
+    let data: String
 }

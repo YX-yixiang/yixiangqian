@@ -71,11 +71,7 @@ struct MeView: View {
         .sheet(isPresented: $showUdidHelp) { udidHelpSheet }
         .sheet(isPresented: $showManualUdid) { manualUdidSheet }
         .sheet(isPresented: $showCert) { CertView() }
-        .alert("关注公众号", isPresented: $showWechat) {
-            Button("知道了", role: .cancel) { }
-        } message: {
-            Text("扫一扫选择相册二维码，点击关注")
-        }
+        .overlay { if showWechat { wechatCard } }
         .task {
             await state.refreshMe()
             await refreshCacheSize()
@@ -514,6 +510,135 @@ struct MeView: View {
         }
     }
 
+    // MARK: - 关注公众号
+
+    private var mpName: String {
+        (state.config?.wechatMpName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var wechatTipText: String {
+        if !mpName.isEmpty {
+            return "微信公众号：\(mpName)\n点「去关注」打开微信，公众号名会自动复制，粘贴搜索即可关注。"
+        }
+        return "点「去关注」打开微信客户端，在微信里搜索公众号后关注。"
+    }
+
+    private var wechatCard: some View {
+        ZStack {
+            Color.black.opacity(0.36)
+                .ignoresSafeArea()
+                .onTapGesture { showWechat = false }
+
+            VStack(spacing: 14) {
+                Text("关注公众号")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(Brand.textPrimary)
+
+                if let qr = state.config?.wechatMpQr, !qr.isEmpty, let url = URL(string: qr) {
+                    AsyncImage(url: url) { phase in
+                        switch phase {
+                        case .success(let img):
+                            img.resizable().scaledToFit()
+                        case .failure:
+                            Image(systemName: "qrcode")
+                                .font(.system(size: 44, weight: .light))
+                                .foregroundColor(Brand.textMuted)
+                        default:
+                            ProgressView().tint(Brand.cyan)
+                        }
+                    }
+                    .frame(width: 148, height: 148)
+                    .padding(6)
+                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.white))
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+
+                Text(wechatTipText)
+                    .font(.system(size: 13))
+                    .foregroundColor(Brand.textSecond)
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 10) {
+                    Button {
+                        showWechat = false
+                    } label: {
+                        Text("知道了")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(Brand.textSecond)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 11)
+                            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Brand.cardLight))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        goWechat()
+                    } label: {
+                        Text("去关注")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 11)
+                            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Brand.cyan))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(20)
+            .frame(maxWidth: 310)
+            .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(Brand.card))
+            .shadow(color: Color.black.opacity(0.18), radius: 24, y: 10)
+            .padding(.horizontal, 32)
+        }
+    }
+
+    /// 「去关注」：后台配了链接就直接打开（微信内链接 / 网页都行），否则复制公众号名并拉起微信。
+    private func goWechat() {
+        let link = (state.config?.socialWechat ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let qr = (state.config?.wechatMpQr ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = mpName
+
+        if !link.isEmpty, let url = URL(string: link) {
+            showWechat = false
+            UIApplication.shared.open(url)
+            return
+        }
+        if !qr.isEmpty, let url = URL(string: qr) {
+            saveQRCode(url)
+        }
+        UIPasteboard.general.string = name.isEmpty ? (state.config?.appName ?? "艺祥签") : name
+        showWechat = false
+        openWeixin(pasted: !name.isEmpty)
+    }
+
+    private func openWeixin(pasted: Bool) {
+        guard let url = URL(string: "weixin://") else { return }
+        let st = state
+        UIApplication.shared.open(url) { ok in
+            DispatchQueue.main.async {
+                if ok {
+                    st.showToast(.init(text: pasted ? "已打开微信，公众号名已复制，粘贴搜索即可关注" : "已打开微信，搜索公众号关注即可", isError: false))
+                } else {
+                    st.showToast(.init(text: "没有检测到微信客户端，请手动打开微信搜索公众号", isError: true))
+                }
+            }
+        }
+    }
+
+    private func saveQRCode(_ url: URL) {
+        let st = state
+        URLSession.shared.dataTask(with: url) { data, _, _ in
+            guard let data, let img = UIImage(data: data) else { return }
+            DispatchQueue.main.async {
+                UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
+                st.showToast(.init(text: "公众号二维码已存到相册，微信「扫一扫 → 相册」可直接关注", isError: false))
+            }
+        }
+        .resume()
+    }
+
     // MARK: - 缓存
 
     private func refreshCacheSize() async {
@@ -522,7 +647,15 @@ struct MeView: View {
     }
 
     static func cacheSizeText() async -> String {
-        await Task.detached(priority: .utility) { () -> String in
+        let bytes = await cacheBytes()
+        if bytes <= 0 { return "0 KB" }
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    /// 真正算进「缓存」的目录：Caches + tmp + 网络缓存。
+    /// 之前只算了 Caches，而 App 的下载临时包、解压中间文件都落在 tmp，所以清理后数字纹丝不动。
+    static func cacheBytes() async -> Int64 {
+        await Task.detached(priority: .utility) { () -> Int64 in
             func folderSize(_ url: URL) -> Int64 {
                 var total: Int64 = 0
                 let fm = FileManager.default
@@ -541,27 +674,45 @@ struct MeView: View {
             if let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
                 total += folderSize(dir)
             }
+            total += folderSize(FileManager.default.temporaryDirectory)
             total += Int64(URLCache.shared.currentDiskUsage)
             total += Int64(URLCache.shared.currentMemoryUsage)
-            if total <= 0 { return "0 KB" }
-            return ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+            return total
         }
         .value
     }
 
     private func clearCache() {
         guard !clearing else { return }
+        if DownloadCenter.shared.jobs.contains(where: { $0.status == "下载中" }) {
+            state.showToast(.init(text: "有下载任务正在进行，等下载完成后再清理", isError: true))
+            return
+        }
         clearing = true
+        let before = cacheText
         Task {
             let fm = FileManager.default
+            // 1) Caches 目录（离线接口缓存、图片缓存等）
             if let dir = fm.urls(for: .cachesDirectory, in: .userDomainMask).first,
                let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: []) {
                 for u in items { try? fm.removeItem(at: u) }
             }
+            // 2) tmp 目录：下载中的 ipa、解压目录、签名工作目录、旧描述文件
+            if let items = try? fm.contentsOfDirectory(at: fm.temporaryDirectory, includingPropertiesForKeys: nil, options: []) {
+                for u in items { try? fm.removeItem(at: u) }
+            }
+            // 3) 网络缓存 + 图标渲染内存缓存
             URLCache.shared.removeAllCachedResponses()
+            IconPackRenderer.clearCache()
+
             await refreshCacheSize()
             clearing = false
-            state.showToast(.init(text: "缓存已清理", isError: false))
+            let after = cacheText
+            if after == before || after == "0 KB" {
+                state.showToast(.init(text: "缓存已清理，临时文件已清空", isError: false))
+            } else {
+                state.showToast(.init(text: "缓存已清理，当前占用 \(after)", isError: false))
+            }
         }
     }
 
@@ -647,6 +798,7 @@ struct MeView: View {
             ("paintpalette.fill", Color(hex: 0xB05CF0), "主题与图标包", "浅色/深色/跟随系统三档外观，下载中心可选多套底栏图标包"),
             ("folder.fill", Color(hex: 0x3D8BFD), "文件管理", "集中管理 IPA、证书、描述文件与下载任务，支持分享与删除"),
             ("wrench.and.screwdriver.fill", Color(hex: 0xF6A03C), "实用工具", "P12 改密、P12/SSL 签名 MobileConfig、系统信息、资讯、账户信息"),
+            ("cart.fill", Color(hex: 0xF7913C), "发卡商城", "选购软件源解锁码与签名证书，下单后在线查看订单与发货内容"),
             ("square.grid.2x2.fill", Color(hex: 0x3D8BFD), "插件库 / 砸壳", "插件浏览与注入、从已安装应用提取可执行文件（开发中）")
         ]
     }
