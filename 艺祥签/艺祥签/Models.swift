@@ -54,8 +54,6 @@ struct UserPayload: Decodable {
     let nickname: String
     let udid: String?
     let device: String?
-    let vipExpireAt: String?
-    let vip: Bool?
     let certCount: Int?
     let signedCount: Int?
     let createdAt: String?

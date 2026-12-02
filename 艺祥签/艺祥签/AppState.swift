@@ -611,8 +611,6 @@ final class AppState: ObservableObject {
                     nickname: user?.nickname ?? "",
                     udid: udid,
                     device: user?.device,
-                    vipExpireAt: user?.vipExpireAt,
-                    vip: user?.vip,
                     certCount: user?.certCount,
                     signedCount: user?.signedCount,
                     createdAt: user?.createdAt,
@@ -772,7 +770,6 @@ final class AppState: ObservableObject {
                 user = UserPayload(
                     id: user?.id ?? 0, nickname: user?.nickname ?? "",
                     udid: udid, device: user?.device,
-                    vipExpireAt: user?.vipExpireAt, vip: user?.vip,
                     certCount: user?.certCount, signedCount: user?.signedCount, createdAt: user?.createdAt,
                     username: user?.username, qqEmail: user?.qqEmail, registered: user?.registered)
             }
