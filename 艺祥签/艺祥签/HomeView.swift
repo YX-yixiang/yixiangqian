@@ -2127,7 +2127,7 @@ struct P8AccountListSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        NavigationStack {
+        AppNavigation {
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 10) {
                     if store.accounts.isEmpty {
@@ -2440,7 +2440,7 @@ struct DevFormSheet: View {
     @State private var isError = false
 
     var body: some View {
-        NavigationStack {
+        AppNavigation {
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 12) {
                     if store.active == nil {
