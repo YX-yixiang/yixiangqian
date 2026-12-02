@@ -561,14 +561,7 @@ struct ToolSheet: View {
             }
 
         case .developer:
-            VStack(alignment: .leading, spacing: 10) {
-                InfoRow(label: "Bundle ID", value: "com.yxqsign.app", mono: true)
-                InfoRow(label: "API 域名", value: AppEnv.apiBaseURL.absoluteString, mono: true)
-                InfoRow(label: "默认源", value: RepoSourceStore.shared.active.url, mono: true)
-                InfoRow(label: "签名方式", value: "服务端 zsign（离线仅浏览）")
-                InfoRow(label: "构建通道", value: "GitHub Actions · macos-latest")
-            }
-            .brandCard()
+            AppleDevView()
 
         case .shell:
             VStack(alignment: .leading, spacing: 10) {
@@ -1592,4 +1585,1172 @@ final class PluginDownloader: NSObject, ObservableObject, URLSessionDownloadDele
         }
     }
 }
+
+// MARK: - 开发者：P8 账户（App Store Connect API Key）
+
+/// 一个 P8 账户的元信息；私钥本体放钥匙串
+struct P8Account: Identifiable, Codable, Equatable {
+    var id: String = UUID().uuidString
+    var alias: String = ""
+    var issuer: String = ""
+    var keyId: String = ""
+    var teamId: String = ""
+    var checkedAt: String = ""
+    var certCount: Int = 0
+    var deviceCount: Int = 0
+    var createdAt: String = ""
+
+    var title: String {
+        if !alias.isEmpty { return alias }
+        if !keyId.isEmpty { return "Key " + keyId }
+        return "未命名账户"
+    }
+}
+
+final class P8AccountStore: ObservableObject {
+    static let shared = P8AccountStore()
+
+    @Published var accounts: [P8Account] = []
+    @Published var activeId: String = ""
+
+    private let listKey = "yxq.p8.accounts.list"
+    private let activeKey = "yxq.p8.accounts.active"
+
+    init() { reload() }
+
+    var active: P8Account? {
+        accounts.first { $0.id == activeId }
+    }
+
+    func secret(_ id: String) -> String {
+        Keychain.read("p8." + id) ?? ""
+    }
+
+    func upsert(_ account: P8Account, p8: String) {
+        if let idx = accounts.firstIndex(where: { $0.id == account.id }) {
+            accounts[idx] = account
+        } else {
+            accounts.append(account)
+        }
+        let trimmed = p8.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            Keychain.save("p8." + account.id, p8)
+        }
+        if activeId.isEmpty {
+            activeId = account.id
+        }
+        persist()
+    }
+
+    func remove(_ account: P8Account) {
+        accounts.removeAll { $0.id == account.id }
+        Keychain.delete("p8." + account.id)
+        if activeId == account.id {
+            activeId = accounts.first?.id ?? ""
+        }
+        persist()
+    }
+
+    func setActive(_ id: String) {
+        activeId = id
+        persist()
+    }
+
+    private func persist() {
+        if let data = try? JSONEncoder().encode(accounts) {
+            UserDefaults.standard.set(data, forKey: listKey)
+        }
+        UserDefaults.standard.set(activeId, forKey: activeKey)
+    }
+
+    func reload() {
+        if let data = UserDefaults.standard.data(forKey: listKey),
+           let list = try? JSONDecoder().decode([P8Account].self, from: data) {
+            accounts = list
+        }
+        let saved = UserDefaults.standard.string(forKey: activeKey) ?? ""
+        activeId = saved
+        if !saved.isEmpty, !accounts.contains(where: { $0.id == saved }) {
+            activeId = accounts.first?.id ?? ""
+        }
+    }
+}
+
+// MARK: - Apple Developer API 数据
+
+struct AppleDevCert: Identifiable, Decodable, Hashable {
+    var id: String
+    var name: String
+    var type: String
+    var typeName: String
+    var expire: String
+    var serial: String
+}
+
+struct AppleDevDevice: Identifiable, Decodable, Hashable {
+    var id: String
+    var name: String
+    var udid: String
+    var status: String
+}
+
+struct AppleDevBundle: Identifiable, Decodable, Hashable {
+    var id: String
+    var identifier: String
+    var name: String
+}
+
+struct AppleDevVerify: Decodable {
+    var teamId: String?
+    var issuer: String?
+    var keyId: String?
+    var certCount: Int?
+    var deviceCount: Int?
+    var bundleCount: Int?
+    var checkedAt: String?
+    var certs: [AppleDevCert]?
+    var devices: [AppleDevDevice]?
+    var bundles: [AppleDevBundle]?
+}
+
+struct AppleDevDeviceResult: Decodable {
+    var id: String
+    var udid: String
+    var name: String
+}
+
+struct AppleDevCertResult: Decodable {
+    var id: String
+    var name: String
+    var type: String
+    var expire: String
+    var certificate: String
+    var privateKey: String
+}
+
+struct AppleDevBundleResult: Decodable {
+    var id: String
+    var identifier: String
+}
+
+struct AppleDevProfileResult: Decodable {
+    var id: String
+    var name: String
+    var content: String
+    var expire: String
+}
+
+/// 最近一次拉取的列表，供各表单复用
+final class AppleDevSession: ObservableObject {
+    static let shared = AppleDevSession()
+
+    @Published var certs: [AppleDevCert] = []
+    @Published var devices: [AppleDevDevice] = []
+    @Published var bundles: [AppleDevBundle] = []
+
+    func apply(_ v: AppleDevVerify) {
+        certs = v.certs ?? []
+        devices = v.devices ?? []
+        bundles = v.bundles ?? []
+    }
+}
+
+func appleDevErrorText(_ e: Error) -> String {
+    if let api = e as? APIError, let text = api.errorDescription, !text.isEmpty {
+        return text
+    }
+    return e.localizedDescription
+}
+
+// MARK: - 开发者主页面
+
+struct AppleDevView: View {
+    @ObservedObject private var store = P8AccountStore.shared
+    @ObservedObject private var session = AppleDevSession.shared
+
+    @State private var accountsOpen = false
+    @State private var formKind: DevFormKind?
+    @State private var busy = false
+    @State private var tip = ""
+    @State private var tipError = false
+    @State private var checkedAt = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            banner
+
+            if !tip.isEmpty {
+                tipBar
+            }
+
+            apiKeySection
+            accountSection
+            quickSection
+            certSection
+
+            Text("P8 密钥只存在本机钥匙串；调用 Apple 接口时随请求发到你自己的服务器中转，服务端不落库、不写日志。")
+                .font(.system(size: 11))
+                .foregroundColor(Brand.textMuted)
+                .lineSpacing(3)
+        }
+        .sheet(isPresented: $accountsOpen) {
+            P8AccountListSheet()
+        }
+        .sheet(item: $formKind) { kind in
+            DevFormSheet(kind: kind) { message, isError in
+                tip = message
+                tipError = isError
+                Task { await refresh(silent: true) }
+            }
+        }
+        .onAppear {
+            guard let account = store.active, !store.secret(account.id).isEmpty else { return }
+            Task { await refresh(silent: true) }
+        }
+    }
+
+    // MARK: 顶部账户横幅
+
+    private var banner: some View {
+        Button {
+            accountsOpen = true
+        } label: {
+            HStack(spacing: 12) {
+                ZStack {
+                    Circle()
+                        .fill(Color.white.opacity(0.22))
+                        .frame(width: 44, height: 44)
+                    Image(systemName: store.active == nil ? "person.badge.key.fill" : "checkmark.seal.fill")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundColor(.white)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(store.active?.title ?? "未选择账户")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(.white)
+                    Text(bannerSubtitle)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.white.opacity(0.92))
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 0)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.85))
+            }
+            .padding(14)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Brand.accent, Brand.accent.opacity(0.72)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var bannerSubtitle: String {
+        guard let account = store.active else {
+            return "点击添加或切换 P8 账户"
+        }
+        if account.teamId.isEmpty {
+            return "Key " + account.keyId + " · 点此切换账户"
+        }
+        return "Team " + account.teamId + " · Key " + account.keyId
+    }
+
+    private var tipBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: tipError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                .font(.system(size: 13))
+                .foregroundColor(tipError ? Brand.orange : Brand.green)
+            Text(tip)
+                .font(.system(size: 12.5))
+                .foregroundColor(Brand.textSecond)
+                .lineSpacing(2)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Brand.cardLight))
+    }
+
+    // MARK: API 密钥
+
+    private var apiKeySection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("API 密钥")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(Brand.textSecond)
+
+            Button {
+                accountsOpen = true
+            } label: {
+                HStack {
+                    Text("点击添加 P8 API 密钥")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(Brand.accent)
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(Brand.textMuted)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 15)
+                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Brand.card))
+            }
+            .buttonStyle(.plain)
+
+            Text("P8 密钥用于调用 Apple Developer API，可在 App Store Connect 后台创建。")
+                .font(.system(size: 11.5))
+                .foregroundColor(Brand.textMuted)
+                .lineSpacing(3)
+                .padding(.horizontal, 2)
+        }
+    }
+
+    // MARK: 账户信息
+
+    private var accountSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("账户信息")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(Brand.textSecond)
+
+            if let account = store.active {
+                VStack(spacing: 9) {
+                    InfoRow(label: "账户备注", value: account.title)
+                    InfoRow(label: "Team ID", value: account.teamId.isEmpty ? "—" : account.teamId, mono: true)
+                    InfoRow(label: "Issuer ID", value: account.issuer, mono: true)
+                    InfoRow(label: "Key ID", value: account.keyId, mono: true)
+                    InfoRow(label: "最近验证", value: account.checkedAt.isEmpty ? "未验证" : account.checkedAt)
+                    InfoRow(label: "证书 / 设备", value: "\(account.certCount) 张 / \(account.deviceCount) 台")
+                }
+                .brandCard()
+            } else {
+                Text("暂无账户信息")
+                    .font(.system(size: 14))
+                    .foregroundColor(Brand.textMuted)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 17)
+                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Brand.card))
+            }
+        }
+    }
+
+    // MARK: 快捷操作
+
+    private var quickSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("快捷操作")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(Brand.textSecond)
+
+            VStack(spacing: 0) {
+                quickRow(icon: "arrow.triangle.2.circlepath", title: "刷新数据") {
+                    Task { await refresh(silent: false) }
+                }
+                Divider().padding(.leading, 48)
+                quickRow(icon: "iphone.gen3", title: "注册设备") { formKind = .device }
+                Divider().padding(.leading, 48)
+                quickRow(icon: "checkmark.seal.fill", title: "创建证书") { formKind = .cert }
+                Divider().padding(.leading, 48)
+                quickRow(icon: "doc.badge.plus", title: "创建描述文件") { formKind = .profile }
+                Divider().padding(.leading, 48)
+                quickRow(icon: "app.badge", title: "创建 Bundle ID") { formKind = .bundle }
+            }
+            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Brand.card))
+        }
+    }
+
+    private func quickRow(icon: String, title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 11) {
+                Image(systemName: icon)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundColor(Brand.accent)
+                    .frame(width: 24)
+                Text(title)
+                    .font(.system(size: 15))
+                    .foregroundColor(Brand.textPrimary)
+                Spacer()
+                if busy && title == "刷新数据" {
+                    ProgressView().tint(Brand.accent).scaleEffect(0.7)
+                } else {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(Brand.textMuted)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 13)
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: 证书管理
+
+    private var certSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("证书管理 (\(session.certs.count))")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(Brand.textSecond)
+                Spacer()
+                if busy {
+                    ProgressView().tint(Brand.accent).scaleEffect(0.7)
+                }
+            }
+
+            if session.certs.isEmpty {
+                Text("暂无证书，点上方「创建证书」生成一张")
+                    .font(.system(size: 13))
+                    .foregroundColor(Brand.textMuted)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 17)
+                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Brand.card))
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(session.certs.enumerated()), id: \.element.id) { pair in
+                        certRow(pair.element, last: pair.offset == session.certs.count - 1)
+                    }
+                }
+                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Brand.card))
+            }
+        }
+    }
+
+    private func certRow(_ cert: AppleDevCert, last: Bool) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "checkmark.seal.fill")
+                    .font(.system(size: 15))
+                    .foregroundColor(Brand.green)
+                    .frame(width: 24)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(cert.name.isEmpty ? cert.typeName : cert.name)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundColor(Brand.textPrimary)
+                        .lineLimit(1)
+                    Text(cert.typeName + " · 到期 " + (cert.expire.isEmpty ? "—" : cert.expire))
+                        .font(.system(size: 11))
+                        .foregroundColor(Brand.textMuted)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+
+            if !last {
+                Divider().padding(.leading, 48)
+            }
+        }
+    }
+
+    // MARK: 数据刷新
+
+    private func refresh(silent: Bool) async {
+        guard let account = store.active else {
+            if !silent {
+                tip = "请先添加并选择一个 P8 账户"
+                tipError = true
+            }
+            return
+        }
+        let p8 = store.secret(account.id)
+        guard !p8.isEmpty else {
+            tip = "这个账户缺少 P8 私钥，请重新编辑后再试"
+            tipError = true
+            return
+        }
+
+        busy = true
+        defer { busy = false }
+
+        do {
+            let result: AppleDevVerify = try await APIClient.shared.post("/api/v1/appledev/verify", body: [
+                "issuer": account.issuer,
+                "key_id": account.keyId,
+                "p8": p8,
+            ])
+            session.apply(result)
+
+            var updated = account
+            if let team = result.teamId, !team.isEmpty {
+                updated.teamId = team
+            }
+            updated.certCount = result.certCount ?? session.certs.count
+            updated.deviceCount = result.deviceCount ?? session.devices.count
+            updated.checkedAt = result.checkedAt ?? ""
+            store.upsert(updated, p8: "")
+            checkedAt = updated.checkedAt
+
+            if !silent {
+                tip = "已验证：\(updated.certCount) 张证书 · \(updated.deviceCount) 台设备 · \(session.bundles.count) 个 Bundle ID"
+                tipError = false
+            }
+        } catch {
+            tip = appleDevErrorText(error)
+            tipError = true
+        }
+    }
+}
+
+enum DevFormKind: String, Identifiable {
+    case device, cert, bundle, profile
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .device: return "注册设备"
+        case .cert: return "创建证书"
+        case .bundle: return "创建 Bundle ID"
+        case .profile: return "创建描述文件"
+        }
+    }
+}
+
+// MARK: - P8 账户列表
+
+struct P8AccountListSheet: View {
+    @ObservedObject private var store = P8AccountStore.shared
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 10) {
+                    if store.accounts.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "key.horizontal.fill")
+                                .font(.system(size: 26))
+                                .foregroundColor(Brand.textMuted)
+                            Text("还没有 P8 账户")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundColor(Brand.textSecond)
+                            Text("在 App Store Connect → 用户和访问 → 密钥 里生成 API 密钥，下载 .p8 文件后填进来。")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(Brand.textMuted)
+                                .multilineTextAlignment(.center)
+                                .lineSpacing(3)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 28)
+                        .padding(.horizontal, 16)
+                        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Brand.card))
+                    } else {
+                        ForEach(store.accounts) { account in
+                            accountRow(account)
+                        }
+                    }
+
+                    NavigationLink {
+                        P8EditorPage(account: nil)
+                    } label: {
+                        Text("添加 P8 账户")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 13)
+                            .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(Brand.accent))
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 4)
+                }
+                .padding(16)
+            }
+            .background(Brand.bgGradient.ignoresSafeArea())
+            .navigationTitle("P8 账户")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }.foregroundColor(Brand.cyan)
+                }
+            }
+        }
+    }
+
+    private func accountRow(_ account: P8Account) -> some View {
+        let isActive = store.activeId == account.id
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(isActive ? Brand.accent : Brand.textMuted.opacity(0.3))
+                    .frame(width: 9, height: 9)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(account.title)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundColor(Brand.textPrimary)
+                    Text(subtitle(account))
+                        .font(.system(size: 11))
+                        .foregroundColor(Brand.textMuted)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 0)
+
+                Button {
+                    store.setActive(account.id)
+                } label: {
+                    Text(isActive ? "当前" : "切换")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(isActive ? Brand.textMuted : .white)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(isActive ? Brand.cardLight : Brand.accent))
+                }
+                .buttonStyle(.plain)
+            }
+
+            HStack(spacing: 16) {
+                NavigationLink {
+                    P8EditorPage(account: account)
+                } label: {
+                    Text("编辑")
+                        .font(.system(size: 12.5))
+                        .foregroundColor(Brand.accent)
+                }
+                .buttonStyle(.plain)
+
+                Button("删除") { store.remove(account) }
+                    .font(.system(size: 12.5))
+                    .foregroundColor(Brand.red)
+                    .buttonStyle(.plain)
+                Spacer()
+            }
+        }
+        .padding(13)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Brand.card))
+    }
+
+    private func subtitle(_ account: P8Account) -> String {
+        var parts: [String] = []
+        if !account.keyId.isEmpty { parts.append("Key " + account.keyId) }
+        if !account.teamId.isEmpty { parts.append("Team " + account.teamId) }
+        if account.certCount > 0 { parts.append("\(account.certCount) 张证书") }
+        return parts.isEmpty ? "未填写密钥信息" : parts.joined(separator: " · ")
+    }
+}
+
+// MARK: - P8 账户编辑
+
+struct P8EditorPage: View {
+    @ObservedObject private var store = P8AccountStore.shared
+    @Environment(\.dismiss) private var dismiss
+
+    let account: P8Account?
+
+    @State private var alias = ""
+    @State private var issuer = ""
+    @State private var keyId = ""
+    @State private var p8 = ""
+    @State private var error = ""
+    @State private var loaded = false
+
+    var body: some View {
+        ScrollView(showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 12) {
+                inputRow("备注名（可选）", text: $alias, placeholder: "例如：公司开发者账号", mono: false)
+
+                inputRow("Issuer ID", text: $issuer, placeholder: "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx", mono: true)
+
+                inputRow("Key ID", text: $keyId, placeholder: "10 位，例如 ABCD123456", mono: true)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("P8 私钥")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(Brand.textMuted)
+                        Spacer()
+                        Button {
+                            importP8()
+                        } label: {
+                            Text("从文件导入 .p8")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(Brand.accent)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    TextEditor(text: $p8)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundColor(Brand.textPrimary)
+                        .frame(height: 150)
+                        .padding(6)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Brand.cardLight))
+                        .disableAutocorrection(true)
+                        .textInputAutocapitalization(.never)
+
+                    if account != nil {
+                        Text("已保存私钥；不修改就留空，需要换密钥时再粘贴新的。")
+                            .font(.system(size: 11))
+                            .foregroundColor(Brand.textMuted)
+                    }
+                }
+                .padding(12)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Brand.card))
+
+                Text("Issuer ID / Key ID 在 App Store Connect → 用户和访问 → 密钥 页面可以复制；.p8 文件只能下载一次，请妥善保存。")
+                    .font(.system(size: 11))
+                    .foregroundColor(Brand.textMuted)
+                    .lineSpacing(3)
+
+                if !error.isEmpty {
+                    Text(error)
+                        .font(.system(size: 12))
+                        .foregroundColor(Brand.red)
+                }
+
+                Button {
+                    save()
+                } label: {
+                    Text("保存")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 13)
+                        .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(Brand.accent))
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 2)
+            }
+            .padding(16)
+        }
+        .background(Brand.bgGradient.ignoresSafeArea())
+        .navigationTitle(account == nil ? "添加 P8 账户" : "编辑 P8 账户")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear(perform: prefill)
+    }
+
+    private func inputRow(_ title: String, text: Binding<String>, placeholder: String, mono: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.system(size: 11.5))
+                .foregroundColor(Brand.textMuted)
+            TextField(placeholder, text: text)
+                .font(.system(size: 14, design: mono ? .monospaced : .default))
+                .foregroundColor(Brand.textPrimary)
+                .textInputAutocapitalization(.never)
+                .disableAutocorrection(true)
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Brand.card))
+    }
+
+    private func prefill() {
+        guard !loaded else { return }
+        loaded = true
+        guard let account else { return }
+        alias = account.alias
+        issuer = account.issuer
+        keyId = account.keyId
+    }
+
+    private func importP8() {
+        FilePickerCoordinator.present { url in
+            guard let url else { return }
+            DispatchQueue.main.async {
+                if let text = try? String(contentsOf: url, encoding: .utf8) {
+                    p8 = text
+                    error = ""
+                } else {
+                    error = "读取文件失败，请确认是文本格式的 .p8"
+                }
+            }
+        }
+    }
+
+    private func save() {
+        let issuerText = issuer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let keyText = keyId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let p8Text = p8.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if issuerText.isEmpty {
+            error = "请填写 Issuer ID"
+            return
+        }
+        if keyText.count < 6 {
+            error = "请填写 Key ID（通常是 10 位）"
+            return
+        }
+        let hasSavedSecret = account != nil && !store.secret(account!.id).isEmpty
+        if p8Text.isEmpty && !hasSavedSecret {
+            error = "请粘贴 .p8 私钥内容，或从文件导入"
+            return
+        }
+        if !p8Text.isEmpty && !p8Text.contains("PRIVATE KEY") {
+            error = "私钥内容里没有 BEGIN PRIVATE KEY，请粘贴完整文件"
+            return
+        }
+
+        var target = account ?? P8Account()
+        target.alias = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+        target.issuer = issuerText
+        target.keyId = keyText
+        if target.createdAt.isEmpty {
+            target.createdAt = P8EditorPage.timestamp()
+        }
+        store.upsert(target, p8: p8Text)
+        store.setActive(target.id)
+        dismiss()
+    }
+
+    static func timestamp() -> String {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd HH:mm"
+        df.locale = Locale(identifier: "zh_CN")
+        return df.string(from: Date())
+    }
+}
+
+// MARK: - 快捷操作表单
+
+struct DevFormSheet: View {
+    let kind: DevFormKind
+    var onDone: (String, Bool) -> Void
+
+    @ObservedObject private var store = P8AccountStore.shared
+    @ObservedObject private var session = AppleDevSession.shared
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var udid = ""
+    @State private var deviceName = "我的设备"
+    @State private var certType = "IOS_DISTRIBUTION"
+    @State private var identifier = ""
+    @State private var bundleName = ""
+    @State private var profileName = ""
+    @State private var profileType = "IOS_APP_ADHOC"
+    @State private var bundleId = ""
+    @State private var certIds: Set<String> = []
+    @State private var deviceIds: Set<String> = []
+
+    @State private var busy = false
+    @State private var message = ""
+    @State private var isError = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 12) {
+                    if store.active == nil {
+                        Text("还没有选择 P8 账户，先回到列表添加一个。")
+                            .font(.system(size: 12.5))
+                            .foregroundColor(Brand.orange)
+                    }
+
+                    formContent
+
+                    if !message.isEmpty {
+                        Text(message)
+                            .font(.system(size: 12))
+                            .foregroundColor(isError ? Brand.red : Brand.green)
+                            .lineSpacing(2)
+                    }
+
+                    Button {
+                        submit()
+                    } label: {
+                        HStack(spacing: 6) {
+                            if busy {
+                                ProgressView().tint(.white).scaleEffect(0.7)
+                            }
+                            Text(busy ? "处理中…" : "提交")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundColor(.white)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 13)
+                        .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(Brand.accent))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(busy)
+                    .padding(.top, 2)
+                }
+                .padding(16)
+            }
+            .background(Brand.bgGradient.ignoresSafeArea())
+            .navigationTitle(kind.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("关闭") { dismiss() }.foregroundColor(Brand.cyan)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var formContent: some View {
+        switch kind {
+        case .device:
+            inputRow("设备 UDID", text: $udid, placeholder: "输入要注册的 UDID", mono: true)
+            inputRow("设备名称", text: $deviceName, placeholder: "例如：我的 iPhone", mono: false)
+            note("UDID 会在 Apple 开发者后台注册，每年最多 100 台设备。")
+
+        case .cert:
+            VStack(alignment: .leading, spacing: 8) {
+                Text("证书类型")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(Brand.textMuted)
+                Picker("证书类型", selection: $certType) {
+                    Text("发布证书").tag("IOS_DISTRIBUTION")
+                    Text("开发证书").tag("IOS_DEVELOPMENT")
+                }
+                .pickerStyle(.segmented)
+            }
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Brand.card))
+            note("服务端会本地生成新的 RSA 私钥与 CSR，再向 Apple 申请证书。私钥只在本次结果里出现一次。")
+
+        case .bundle:
+            inputRow("Bundle ID", text: $identifier, placeholder: "例如 com.yourname.app", mono: true)
+            inputRow("显示名称", text: $bundleName, placeholder: "不填则用 Bundle ID", mono: false)
+            note("Bundle ID 创建后长期有效，同一账号下不能重复。")
+
+        case .profile:
+            inputRow("描述文件名称", text: $profileName, placeholder: "例如 YXQ AdHoc", mono: false)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("类型")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(Brand.textMuted)
+                Picker("类型", selection: $profileType) {
+                    Text("Ad Hoc").tag("IOS_APP_ADHOC")
+                    Text("开发").tag("IOS_APP_DEVELOPMENT")
+                    Text("商店").tag("IOS_APP_STORE")
+                }
+                .pickerStyle(.segmented)
+            }
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Brand.card))
+
+            bundlePicker
+            certPicker
+            if profileType != "IOS_APP_STORE" {
+                devicePicker
+            }
+            note("Ad Hoc / 开发描述文件必须勾选证书与设备；商店描述文件不需要设备。")
+
+        }
+    }
+
+    private var bundlePicker: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Bundle ID")
+                .font(.system(size: 11.5))
+                .foregroundColor(Brand.textMuted)
+            if session.bundles.isEmpty {
+                Text("列表为空，先点「刷新数据」，或去创建 Bundle ID")
+                    .font(.system(size: 12.5))
+                    .foregroundColor(Brand.textMuted)
+            } else {
+                Picker("Bundle ID", selection: $bundleId) {
+                    Text("请选择").tag("")
+                    ForEach(session.bundles) { item in
+                        Text(item.identifier).tag(item.id)
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Brand.card))
+    }
+
+    private var certPicker: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("选择证书")
+                .font(.system(size: 11.5))
+                .foregroundColor(Brand.textMuted)
+            if session.certs.isEmpty {
+                Text("没有可用证书，先创建一张")
+                    .font(.system(size: 12.5))
+                    .foregroundColor(Brand.textMuted)
+            } else {
+                VStack(spacing: 6) {
+                    ForEach(session.certs) { cert in
+                        selectRow(title: cert.name.isEmpty ? cert.typeName : cert.name,
+                                  subtitle: cert.typeName + " · " + (cert.expire.isEmpty ? "—" : cert.expire),
+                                  selected: certIds.contains(cert.id)) {
+                            if certIds.contains(cert.id) {
+                                certIds.remove(cert.id)
+                            } else {
+                                certIds.insert(cert.id)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Brand.card))
+    }
+
+    private var devicePicker: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("选择设备 (\(deviceIds.count)/\(session.devices.count))")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(Brand.textMuted)
+                Spacer()
+                Button("全选") { deviceIds = Set(session.devices.map { $0.id }) }
+                    .font(.system(size: 11.5))
+                    .foregroundColor(Brand.accent)
+                    .buttonStyle(.plain)
+            }
+            if session.devices.isEmpty {
+                Text("没有已注册设备")
+                    .font(.system(size: 12.5))
+                    .foregroundColor(Brand.textMuted)
+            } else {
+                VStack(spacing: 6) {
+                    ForEach(session.devices) { device in
+                        selectRow(title: device.name.isEmpty ? device.udid : device.name,
+                                  subtitle: device.udid,
+                                  selected: deviceIds.contains(device.id)) {
+                            if deviceIds.contains(device.id) {
+                                deviceIds.remove(device.id)
+                            } else {
+                                deviceIds.insert(device.id)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Brand.card))
+    }
+
+    private func selectRow(title: String, subtitle: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 9) {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 15))
+                    .foregroundColor(selected ? Brand.accent : Brand.textMuted.opacity(0.6))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundColor(Brand.textPrimary)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundColor(Brand.textMuted)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 3)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func inputRow(_ title: String, text: Binding<String>, placeholder: String, mono: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.system(size: 11.5))
+                .foregroundColor(Brand.textMuted)
+            TextField(placeholder, text: text)
+                .font(.system(size: 14, design: mono ? .monospaced : .default))
+                .foregroundColor(Brand.textPrimary)
+                .textInputAutocapitalization(.never)
+                .disableAutocorrection(true)
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Brand.card))
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 11))
+            .foregroundColor(Brand.textMuted)
+            .lineSpacing(3)
+    }
+
+    private func submit() {
+        guard let account = store.active else {
+            message = "请先添加并选择 P8 账户"
+            isError = true
+            return
+        }
+        let p8 = store.secret(account.id)
+        guard !p8.isEmpty else {
+            message = "这个账户缺少 P8 私钥，请重新编辑"
+            isError = true
+            return
+        }
+
+        busy = true
+        message = ""
+
+        Task {
+            var body: [String: Any] = [
+                "issuer": account.issuer,
+                "key_id": account.keyId,
+                "p8": p8,
+            ]
+
+            do {
+                switch kind {
+                case .device:
+                    body["action"] = "register"
+                    body["udid"] = udid.trimmingCharacters(in: .whitespacesAndNewlines)
+                    body["name"] = deviceName
+                    let result: AppleDevDeviceResult = try await APIClient.shared.post("/api/v1/appledev/devices", body: body)
+                    finish("设备已注册：" + result.udid, false)
+
+                case .cert:
+                    body["action"] = "create"
+                    body["type"] = certType
+                    let result: AppleDevCertResult = try await APIClient.shared.post("/api/v1/appledev/certs", body: body)
+                    finish("证书已创建：\(result.id)，到期 \(result.expire.isEmpty ? "—" : result.expire)", false)
+
+                case .bundle:
+                    body["action"] = "create"
+                    body["identifier"] = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+                    body["name"] = bundleName
+                    let result: AppleDevBundleResult = try await APIClient.shared.post("/api/v1/appledev/bundle", body: body)
+                    finish("Bundle ID 已创建：" + result.identifier, false)
+
+                case .profile:
+                    body["action"] = "create"
+                    body["name"] = profileName
+                    body["type"] = profileType
+                    body["bundle_id"] = bundleId
+                    body["certificates"] = Array(certIds)
+                    body["devices"] = Array(deviceIds)
+                    let result: AppleDevProfileResult = try await APIClient.shared.post("/api/v1/appledev/profile", body: body)
+                    finish("描述文件已创建：\(result.name)，到期 \(result.expire.isEmpty ? "—" : result.expire)", false)
+                }
+            } catch {
+                busy = false
+                message = appleDevErrorText(error)
+                isError = true
+                onDone(message, true)
+            }
+        }
+    }
+
+    private func finish(_ text: String, _ failed: Bool) {
+        busy = false
+        message = text
+        isError = failed
+        onDone(text, failed)
+    }
+}
+
+
+
 
