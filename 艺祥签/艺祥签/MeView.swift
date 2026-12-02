@@ -26,6 +26,7 @@ struct MeView: View {
     @State private var showTheme = false
     @State private var showLaunch = false
     @State private var showThemeSettings = false
+    @State private var showWechat = false
     @State private var checking = false
     @State private var cacheText = "—"
     @State private var clearing = false
@@ -72,6 +73,11 @@ struct MeView: View {
         .sheet(isPresented: $showUdidHelp) { udidHelpSheet }
         .sheet(isPresented: $showManualUdid) { manualUdidSheet }
         .sheet(isPresented: $showCert) { CertView() }
+        .alert("关注公众号", isPresented: $showWechat) {
+            Button("知道了", role: .cancel) { }
+        } message: {
+            Text("扫一扫选择相册二维码，点击关注")
+        }
         .task {
             await state.refreshMe()
             await refreshCacheSize()
@@ -396,10 +402,17 @@ struct MeView: View {
                      action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 12) {
-                Image(systemName: icon)
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundColor(color)
-                    .frame(width: 28)
+                ZStack {
+                    Circle()
+                        .fill(
+                            LinearGradient(colors: [color.opacity(0.22), color.opacity(0.10)],
+                                           startPoint: .topLeading, endPoint: .bottomTrailing)
+                        )
+                    Image(systemName: icon)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundColor(color)
+                }
+                .frame(width: 32, height: 32)
                 Text(title)
                     .font(.system(size: 15))
                     .foregroundColor(Brand.textPrimary)
@@ -427,7 +440,7 @@ struct MeView: View {
     }
 
     private var sep: some View {
-        Rectangle().fill(Brand.stroke).frame(height: 1).padding(.leading, 56)
+        Rectangle().fill(Brand.stroke).frame(height: 1).padding(.leading, 60)
     }
 
     // MARK: - 外观设置
@@ -466,12 +479,8 @@ struct MeView: View {
                 openLink(state.config?.socialQq, name: "QQ 群")
             }
             sep
-            row(icon: "paperplane.fill", color: Color(hex: 0x2F6BFF), title: "加入 Telegram 频道") {
-                openLink(state.config?.socialTg, name: "Telegram 频道")
-            }
-            sep
             row(icon: "qrcode.viewfinder", color: Color(hex: 0x3D6BFF), title: "关注微信公众号") {
-                openLink(state.config?.socialWechat, name: "微信公众号")
+                showWechat = true
             }
             sep
             row(icon: "heart.fill", color: Brand.red, title: "友情赞助") {

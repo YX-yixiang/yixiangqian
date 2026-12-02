@@ -241,13 +241,22 @@ struct ToolsView: View {
                     LazyVGrid(columns: columns, spacing: 20) {
                         ForEach(ToolsView.tools) { t in
                             Button { tap(t) } label: {
-                                VStack(spacing: 8) {
+                                VStack(spacing: 9) {
                                     ZStack {
-                                        RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                            .fill(t.color.opacity(0.16))
-                                            .frame(width: 64, height: 64)
+                                        Circle()
+                                            .fill(
+                                                LinearGradient(
+                                                    colors: [t.color.opacity(0.22), t.color.opacity(0.09)],
+                                                    startPoint: .topLeading,
+                                                    endPoint: .bottomTrailing
+                                                )
+                                            )
+                                            .frame(width: 62, height: 62)
+                                        Circle()
+                                            .stroke(t.color.opacity(0.16), lineWidth: 1)
+                                            .frame(width: 62, height: 62)
                                         Image(systemName: t.icon)
-                                            .font(.system(size: 26, weight: .semibold))
+                                            .font(.system(size: 24, weight: .semibold))
                                             .foregroundColor(t.color)
                                     }
                                     Text(t.title)
@@ -316,16 +325,16 @@ struct ToolsView: View {
     // MARK: 工具定义
 
     static let tools: [ToolItem] = [
-        ToolItem(title: "激活管理", icon: "key.icloud.fill", color: Color(hex: 0xF2C14E), kind: .activation),
-        ToolItem(title: "资讯信息", icon: "doc.text.image.fill", color: Color(hex: 0xFF8A4C), kind: .news),
+        ToolItem(title: "激活管理", icon: "rosette", color: Color(hex: 0xF2C14E), kind: .activation),
+        ToolItem(title: "资讯信息", icon: "megaphone.fill", color: Color(hex: 0xFF8A4C), kind: .news),
         ToolItem(title: "UDID 检测", icon: "number.circle.fill", color: Color(hex: 0x2F6BFF), kind: .udid),
         ToolItem(title: "系统信息", icon: "info.circle.fill", color: Color(hex: 0xB05CF0), kind: .system),
-        ToolItem(title: "证书检测", icon: "checkmark.shield.fill", color: Color(hex: 0x3DDC97), kind: .cert),
+        ToolItem(title: "证书检测", icon: "seal.fill", color: Color(hex: 0x3DDC97), kind: .cert),
         ToolItem(title: "修改 P12 密码", icon: "key.fill", color: Color(hex: 0xF6A03C), kind: .p12Password),
-        ToolItem(title: "P12 签名 MobileConfig", icon: "hand.point.up.left.fill", color: Color(hex: 0xC86BF0), kind: .p12Config),
-        ToolItem(title: "SSL 签名 MobileConfig", icon: "lock.shield.fill", color: Color(hex: 0x37D4E0), kind: .sslConfig),
+        ToolItem(title: "P12 签名 MobileConfig", icon: "signature", color: Color(hex: 0xC86BF0), kind: .p12Config),
+        ToolItem(title: "SSL 签名 MobileConfig", icon: "lock.fill", color: Color(hex: 0x37D4E0), kind: .sslConfig),
         ToolItem(title: "开发者证书", icon: "hammer.fill", color: Color(hex: 0xE8574A), kind: .developer),
-        ToolItem(title: "插件库", icon: "square.grid.2x2.fill", color: Color(hex: 0x3D8BFD), kind: .plugin),
+        ToolItem(title: "插件库", icon: "puzzlepiece.extension.fill", color: Color(hex: 0x3D8BFD), kind: .plugin),
         ToolItem(title: "应用砸壳", icon: "shippingbox.fill", color: Color(hex: 0x34C759), kind: .shell),
         ToolItem(title: "发卡商城（开发中）", icon: "cart.fill", color: Color(hex: 0xF7913C), kind: .cardShop),
     ]

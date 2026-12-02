@@ -1595,15 +1595,69 @@ struct IconPackStoreView: View {
             }
         }
         .task { await load() }
-        .alert("更换底栏图标", isPresented: Binding(
-            get: { choice != nil },
-            set: { if !$0 { choice = nil } }
-        )) {
-            Button("取消", role: .cancel) { choice = nil }
-            Button("更换") { confirmChoice() }
-        } message: {
-            Text(alertMessage)
+        .overlay { if choice != nil { confirmCard } }
+    }
+
+    /// 二次确认用自绘弹层：iOS 15 的 sheet 里系统 alert 经常弹不出来，点了像没反应
+    private var confirmCard: some View {
+        ZStack {
+            Color.black.opacity(0.32)
+                .ignoresSafeArea()
+                .onTapGesture { choice = nil }
+
+            VStack(spacing: 14) {
+                Text("更换底栏图标")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(Brand.textPrimary)
+                Text(alertMessage)
+                    .font(.system(size: 13))
+                    .foregroundColor(Brand.textSecond)
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 10) {
+                    Button {
+                        choice = nil
+                    } label: {
+                        Text("取消")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(Brand.textSecond)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 11)
+                            .background(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .fill(Brand.cardLight)
+                            )
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        confirmChoice()
+                    } label: {
+                        Text("更换")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 11)
+                            .background(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .fill(Brand.accent)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.top, 2)
+            }
+            .padding(20)
+            .frame(maxWidth: 300)
+            .background(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .fill(Brand.card)
+            )
+            .padding(.horizontal, 40)
         }
+        .zIndex(20)
     }
 
     private var alertMessage: String {
