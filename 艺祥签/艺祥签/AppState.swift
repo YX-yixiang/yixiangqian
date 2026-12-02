@@ -173,7 +173,7 @@ enum DeviceInfo {
 
     /// 序列号（优先 MobileGestalt；iOS 26 受限时再从 IOKit 平台专家设备读取）
     static var serialNumber: String {
-        for key in ["SerialNumber", "SerialNo"] {
+        for key in ["SerialNumber", "SerialNo", "SerialNumberString", "serial-number"] {
             if let value = MobileGestalt.string(key),
                !value.isEmpty, value != "—" {
                 return value

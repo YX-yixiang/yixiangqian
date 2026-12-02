@@ -1101,11 +1101,13 @@ private struct UdidToolView: View {
     }
 
     private func localResult(for value: String) -> UdidQueryResult {
+        let serial = DeviceInfo.serialNumber
+        let serialReadable = serial != "—" && !serial.isEmpty
         let basic = [
             UdidInfoLine("display", "平台", "ios"),
             UdidInfoLine("iphone", "类型", DeviceInfo.deviceType.lowercased()),
             UdidInfoLine("laptopcomputer", "型号", DeviceInfo.modelName),
-            UdidInfoLine("number", "序列号", DeviceInfo.serialNumber, mono: true),
+            UdidInfoLine("number", "序列号", serialReadable ? serial : "系统未开放", mono: serialReadable),
             UdidInfoLine("cpu", "机型标识", DeviceInfo.hardware, mono: true),
             UdidInfoLine("gear", "系统版本", DeviceInfo.system)
         ]
@@ -1133,7 +1135,9 @@ private struct UdidToolView: View {
         return UdidQueryResult(
             udid: value,
             sections: [("基本信息", basic), ("硬件与网络", hardware), ("设备标识", identity)],
-            note: "以上为本机实时读取；序列号、Wi-Fi/蓝牙地址来自系统设备信息接口，换机或刷机会变化。"
+            note: serialReadable
+                ? "以上为本机实时读取；序列号、Wi-Fi/蓝牙地址来自系统设备信息接口，换机或刷机会变化。序列号已自动同步到云端，其他设备查这个 UDID 也能看到。"
+                : "序列号一栏显示「系统未开放」是 iOS 17 及以上系统的限制：系统不再向 App 提供序列号，iOS 15/16 可以读到。本机 UDID、机型、ECID、芯片与硬件参数不受影响。"
         )
     }
 
