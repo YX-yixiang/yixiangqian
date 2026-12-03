@@ -745,10 +745,13 @@ struct AddRepoSourceSheet: View {
                             .padding(.horizontal, 12)
                             .padding(.vertical, 12)
                         if url.isEmpty {
-                            Text("https://sign.yixsc.cn/appstore")
-                                .font(.system(size: 12.5, design: .monospaced))
+                            Text("粘贴软件源地址，须以 http:// 或 https:// 开头")
+                                .font(.system(size: 12.5))
                                 .foregroundColor(Color(uiColor: .placeholderText))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
                                 .padding(.leading, 12)
+                                .padding(.trailing, 12)
                                 .allowsHitTesting(false)
                         }
                     }
