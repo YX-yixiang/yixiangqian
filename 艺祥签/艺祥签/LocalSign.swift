@@ -245,6 +245,26 @@ final class LocalCertStore: ObservableObject {
         return cert
     }
 
+    /// 服务器「刷新拉取」下来的证书（base64）直接落盘入库；同一本已存在会复用
+    @discardableResult
+    func importPulled(_ c: PulledCert) throws -> LocalCert? {
+        guard let p12Data = Data(base64Encoded: c.p12, options: .ignoreUnknownCharacters),
+              let mpData = Data(base64Encoded: c.mobileprovision, options: .ignoreUnknownCharacters),
+              !p12Data.isEmpty else {
+            return nil
+        }
+        let uid = UUID().uuidString
+        let tmpP12 = FileManager.default.temporaryDirectory.appendingPathComponent("\(uid).p12")
+        let tmpMp = FileManager.default.temporaryDirectory.appendingPathComponent("\(uid).mobileprovision")
+        try p12Data.write(to: tmpP12)
+        try mpData.write(to: tmpMp)
+        defer {
+            try? FileManager.default.removeItem(at: tmpP12)
+            try? FileManager.default.removeItem(at: tmpMp)
+        }
+        return try importCert(p12: tmpP12, prov: tmpMp, password: c.password.isEmpty ? "1" : c.password)
+    }
+
     /// 证书类型：企业 / 开发 / 设备授权 / 发布
     static func typeText(allDevices: Bool, devices: Int, canDebug: Bool) -> String {
         if allDevices { return "企业证书（不限设备）" }

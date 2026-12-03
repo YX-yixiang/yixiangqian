@@ -14,6 +14,7 @@ struct CertView: View {
 
     @State private var showImport = false
     @State private var deleting: LocalCert?
+    @State private var pulling = false
 
     var body: some View {
         AppNavigation {
@@ -25,6 +26,24 @@ struct CertView: View {
                         Text("本机证书 \(certs.items.count) 张")
                             .font(.system(size: 12.5)).foregroundColor(Brand.textMuted)
                         Spacer()
+                        Button { pullCerts() } label: {
+                            HStack(spacing: 5) {
+                                if pulling {
+                                    ProgressView().scaleEffect(0.6).frame(width: 12, height: 12)
+                                } else {
+                                    Image(systemName: "arrow.triangle.2.circlepath").font(.system(size: 11, weight: .semibold))
+                                }
+                                Text(pulling ? "拉取中…" : "刷新拉取")
+                                    .font(.system(size: 12.5, weight: .medium))
+                            }
+                            .foregroundColor(pulling ? Brand.textMuted : Brand.cyan)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(Capsule().fill(Brand.cardLight).overlay(Capsule().stroke(Brand.stroke, lineWidth: 1)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(pulling)
+
                         Button { showImport = true } label: {
                             Text("导入证书")
                                 .font(.system(size: 12.5, weight: .medium))
@@ -62,6 +81,47 @@ struct CertView: View {
             }
             .sheet(isPresented: $showImport) {
                 ImportCertSheet().environmentObject(state)
+            }
+        }
+    }
+
+    /// 刷新拉取：按本机 UDID 去服务器把各证书站里属于这台设备的证书全拉下来
+    private func pullCerts() {
+        guard !pulling else { return }
+        if state.currentUdid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            state.showToast(.init(text: "先保存本机 UDID，才能按设备拉证书", isError: true))
+            return
+        }
+        pulling = true
+        Task {
+            do {
+                let list = try await APIClient.shared.pullCerts()
+                var added = 0
+                var existed = 0
+                var failed = 0
+                for c in list {
+                    let before = LocalCertStore.shared.items.count
+                    do {
+                        _ = try LocalCertStore.shared.importPulled(c)
+                        if LocalCertStore.shared.items.count > before { added += 1 } else { existed += 1 }
+                    } catch {
+                        failed += 1
+                    }
+                }
+                pulling = false
+                if added == 0 && existed == 0 {
+                    state.showToast(.init(text: failed > 0 ? "拉取到的证书解析失败，检查密码是否正确" : "没有拉取到证书", isError: true))
+                } else if added == 0 {
+                    state.showToast(.init(text: "拉到的 \(existed) 本本机已经有了", isError: false))
+                } else {
+                    var msg = "拉取到 \(added) 本证书"
+                    if existed > 0 { msg += "，\(existed) 本已存在" }
+                    if failed > 0 { msg += "，\(failed) 本解析失败" }
+                    state.showToast(.init(text: msg, isError: false))
+                }
+            } catch {
+                pulling = false
+                state.showToast(.init(text: "拉取失败：\(error.localizedDescription)", isError: true))
             }
         }
     }

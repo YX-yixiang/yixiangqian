@@ -195,6 +195,19 @@ final class APIClient {
         }
     }
 
+    /// 一次把本机 UDID 在各证书站里的全部证书拉回来（有几本给几本）
+    /// 走裸请求：证书是 base64 大包，不能进缓存
+    func pullCerts() async throws -> [PulledCert] {
+        let req = try makeRequest("/api/v1/cert/pull", method: "GET", query: nil)
+        let (data, _) = try await URLSession.shared.data(for: req)
+        let env = try decoder.decode(APIEnvelope<PulledCertList>.self, from: data)
+        if env.code == 401 { throw APIError.unauthorized }
+        if env.code != 0 {
+            throw APIError.server(env.msg.isEmpty ? "拉取证书失败（\(env.code)）" : env.msg)
+        }
+        return env.data?.list ?? []
+    }
+
     func get<T: Decodable>(_ path: String, query: [String: String]? = nil) async throws -> T {
         let key = cacheKey(path, query)
         let req = try makeRequest(path, method: "GET", query: query)

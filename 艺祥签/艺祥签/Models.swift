@@ -74,6 +74,34 @@ struct AccountUpdateResult: Decodable {
     let user: UserPayload
 }
 
+// MARK: - 云端证书「刷新拉取」
+
+struct PulledCertList: Decodable {
+    let total: Int
+    let udid: String?
+    let list: [PulledCert]
+}
+
+struct PulledCert: Decodable, Identifiable {
+    let id: String
+    let source: String
+    let name: String
+    let p12: String
+    let mobileprovision: String
+    let password: String
+    let state: String
+    let stateLabel: String
+    let expireAt: String
+    let daysLeft: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case id, source, name, p12, mobileprovision, password, state
+        case stateLabel = "state_label"
+        case expireAt = "expire_at"
+        case daysLeft = "days_left"
+    }
+}
+
 // MARK: - 证书
 
 struct CertItem: Decodable, Identifiable {
