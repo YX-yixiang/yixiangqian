@@ -26,6 +26,17 @@ struct LocalCert: Codable, Identifiable, Equatable {
     var expireAt: String
     var deviceCount: Int
 
+    // 以下为「证书检测」增强字段，老数据没有这些键时为 nil，不影响解码
+    var certType: String?
+    var teamName: String?
+    var notBefore: String?
+    var serialNumber: String?
+    var allDevices: Bool?
+    var canDebug: Bool?
+    var entitlements: [String]?
+    var profileUuid: String?
+    var createdProfileAt: String?
+
     /// 沙盒路径会随重装/更新变化，所以存相对路径，用的时候再解析成当前容器的绝对路径
     var p12Resolved: String { LocalCertStore.resolve(p12Path) }
     var provResolved: String { LocalCertStore.resolve(provPath) }
@@ -33,6 +44,14 @@ struct LocalCert: Codable, Identifiable, Equatable {
     var hasP12: Bool { !p12Resolved.isEmpty }
     var hasProfile: Bool { !provResolved.isEmpty }
     var fileName: String { (p12Path as NSString).lastPathComponent }
+
+    /// 证书类型：企业证书 / 开发证书 / 发布证书 / 设备授权
+    var typeText: String {
+        if let t = certType, !t.isEmpty { return t }
+        if allDevices == true { return "企业证书" }
+        if deviceCount > 0 { return canDebug == true ? "开发证书" : "设备授权证书" }
+        return "未知类型"
+    }
 }
 
 enum LocalSignError: LocalizedError {
@@ -183,11 +202,13 @@ final class LocalCertStore: ObservableObject {
         var expire = info.expireAt
         var devices = 0
         var name = info.name
+        var prof = ProvisionInfo()
 
         if let prov {
             let dst = try copy(prov, ext: "mobileprovision", uid: uid)
             dstProv = "Certs/\(uid).mobileprovision"
             let meta = try Self.parseProvision(dst)
+            prof = meta
             bundleId = meta.bundleId
             if !meta.teamId.isEmpty { team = meta.teamId }
             if !meta.expireAt.isEmpty { expire = meta.expireAt }
@@ -208,10 +229,26 @@ final class LocalCertStore: ObservableObject {
         let cert = LocalCert(id: uid, name: name.isEmpty ? "本地证书" : name,
                              p12Path: "Certs/\(uid).p12", provPath: dstProv,
                              password: password, bundleId: bundleId, teamId: team,
-                             expireAt: expire, deviceCount: devices)
+                             expireAt: expire, deviceCount: devices,
+                             certType: Self.typeText(allDevices: prof.allDevices, devices: devices, canDebug: prof.canDebug),
+                             teamName: prof.teamName,
+                             notBefore: info.notBefore,
+                             serialNumber: info.serial,
+                             allDevices: prof.allDevices,
+                             canDebug: prof.canDebug,
+                             entitlements: prof.entitlements.isEmpty ? nil : prof.entitlements,
+                             profileUuid: prof.uuid,
+                             createdProfileAt: prof.created)
         items.insert(cert, at: 0)
         save()
         return cert
+    }
+
+    /// 证书类型：企业 / 开发 / 设备授权 / 发布
+    static func typeText(allDevices: Bool, devices: Int, canDebug: Bool) -> String {
+        if allDevices { return "企业证书（不限设备）" }
+        if devices > 0 { return canDebug ? "开发证书（设备授权）" : "Ad Hoc 证书" }
+        return "发布证书（App Store）"
     }
 
     /// 给已有证书补/换描述文件（旧版路径失效时也能救回来）
@@ -232,6 +269,13 @@ final class LocalCertStore: ObservableObject {
         if !meta.teamId.isEmpty { c.teamId = meta.teamId }
         if !meta.expireAt.isEmpty { c.expireAt = meta.expireAt }
         c.deviceCount = meta.devices
+        c.allDevices = meta.allDevices
+        c.canDebug = meta.canDebug
+        c.entitlements = meta.entitlements.isEmpty ? nil : meta.entitlements
+        c.profileUuid = meta.uuid
+        c.createdProfileAt = meta.created
+        if !meta.teamName.isEmpty { c.teamName = meta.teamName }
+        c.certType = Self.typeText(allDevices: meta.allDevices, devices: meta.devices, canDebug: meta.canDebug)
         if let idx = items.firstIndex(where: { $0.id == cert.id }) {
             items[idx] = c
             save()
@@ -262,7 +306,31 @@ final class LocalCertStore: ObservableObject {
 
     // MARK: 解析
 
-    struct P12Info { var name: String; var teamId: String; var expireAt: String }
+    struct P12Info {
+        var name: String
+        var teamId: String
+        var expireAt: String
+        var notBefore: String = ""
+        var serial: String = ""
+    }
+
+    /// 从 X.509 里取有效期 / 序列号
+    static func certDate(_ cert: SecCertificate, _ oid: CFString) -> Date? {
+        guard let dict = SecCertificateCopyValues(cert, [oid] as CFArray, nil) as? [String: Any],
+              let entry = dict[oid as String] as? [String: Any],
+              let value = entry[kSecPropertyKeyValue as String] as? Date else { return nil }
+        return value
+    }
+
+    static func certSerial(_ cert: SecCertificate) -> String {
+        guard let dict = SecCertificateCopyValues(cert, [kSecOIDX509V1SerialNumber] as CFArray, nil) as? [String: Any],
+              let entry = dict[kSecOIDX509V1SerialNumber as String] as? [String: Any] else { return "" }
+        if let data = entry[kSecPropertyKeyValue as String] as? Data {
+            return data.map { String(format: "%02X", $0) }.joined()
+        }
+        if let text = entry[kSecPropertyKeyValue as String] as? String { return text }
+        return ""
+    }
 
     static func parseP12(_ url: URL, password: String) throws -> P12Info {
         var data = try Data(contentsOf: url)
@@ -301,12 +369,74 @@ final class LocalCertStore: ObservableObject {
             team = String(name[name.index(after: l)..<r])
         }
         var expire = ""
+        if let d = certDate(cert, kSecOIDX509V1ValidityNotAfter) {
+            expire = shortDateString(d)
+        }
+        var notBefore = ""
+        if let d = certDate(cert, kSecOIDX509V1ValidityNotBefore) {
+            notBefore = shortDateString(d)
+        }
+        let serial = certSerial(cert)
 
         if name.isEmpty { name = "本地证书" }
-        return P12Info(name: name, teamId: team, expireAt: expire)
+        return P12Info(name: name, teamId: team, expireAt: expire, notBefore: notBefore, serial: serial)
     }
 
-    static func parseProvision(_ url: URL) throws -> (name: String, bundleId: String, teamId: String, expireAt: String, devices: Int) {
+    struct ProvisionInfo {
+        var name = ""
+        var bundleId = ""
+        var teamId = ""
+        var teamName = ""
+        var expireAt = ""
+        var created = ""
+        var devices = 0
+        var allDevices = false
+        var canDebug = false
+        var uuid = ""
+        var appId = ""
+        var entitlements: [String] = []
+    }
+
+    /// 把 Entitlements 翻成人能看懂的权限清单
+    static func entitlementLines(_ ent: [String: Any]) -> [String] {
+        let labels: [String: String] = [
+            "application-identifier": "应用标识",
+            "com.apple.developer.team-identifier": "团队标识",
+            "aps-environment": "推送环境",
+            "get-task-allow": "可调试",
+            "keychain-access-groups": "钥匙串组",
+            "com.apple.developer.associated-domains": "关联域名",
+            "com.apple.security.application-groups": "App 组",
+            "com.apple.developer.icloud-container-identifiers": "iCloud 容器",
+            "com.apple.developer.icloud-services": "iCloud 服务",
+            "com.apple.developer.in-app-payments": "Apple Pay 商户",
+            "com.apple.developer.applesignin": "Sign in with Apple",
+            "com.apple.developer.healthkit": "HealthKit",
+            "com.apple.developer.homekit": "HomeKit",
+            "com.apple.developer.networking.networkextension": "网络扩展",
+            "com.apple.developer.usernotifications.communication": "通信通知",
+            "com.apple.developer.siri": "Siri",
+            "beta-reports-active": "TestFlight 上报",
+            "com.apple.developer.devicecheck.appattest-environment": "App Attest",
+        ]
+        var out: [String] = []
+        for (key, value) in ent.sorted(by: { $0.key < $1.key }) {
+            let label = labels[key] ?? key
+            if let arr = value as? [Any] {
+                let preview = arr.prefix(2).map { "\($0)" }.joined(separator: "、")
+                var line = "\(label)：\(arr.count) 项"
+                if !preview.isEmpty { line += "（\(preview)\(arr.count > 2 ? "…" : "")）" }
+                out.append(line)
+            } else if let b = value as? Bool {
+                out.append("\(label)：\(b ? "是" : "否")")
+            } else {
+                out.append("\(label)：\(value)")
+            }
+        }
+        return out
+    }
+
+    static func parseProvision(_ url: URL) throws -> ProvisionInfo {
         let data = try Data(contentsOf: url)
         let open = "<?xml".data(using: .utf8)!
         let close = "</plist>".data(using: .utf8)!
@@ -320,18 +450,24 @@ final class LocalCertStore: ObservableObject {
         guard let dict = try PropertyListSerialization.propertyList(from: sub, options: [], format: nil) as? [String: Any] else {
             throw LocalSignError.badProfile
         }
-        let name = dict["Name"] as? String ?? ""
-        let team = (dict["TeamIdentifier"] as? [String])?.first ?? ""
-        var expire = ""
-        if let d = dict["ExpirationDate"] as? Date { expire = shortDateString(d) }
-        let devices = (dict["ProvisionedDevices"] as? [String])?.count ?? 0
-        let ent = dict["Entitlements"] as? [String: Any]
-        let appId = ent?["application-identifier"] as? String ?? ""
-        var bundle = ""
-        if let dot = appId.firstIndex(of: ".") {
-            bundle = String(appId[appId.index(after: dot)...])
+        var info = ProvisionInfo()
+        info.name = dict["Name"] as? String ?? ""
+        info.teamId = (dict["TeamIdentifier"] as? [String])?.first ?? ""
+        info.teamName = dict["TeamName"] as? String ?? ""
+        info.uuid = dict["UUID"] as? String ?? ""
+        if let d = dict["ExpirationDate"] as? Date { info.expireAt = shortDateString(d) }
+        if let d = dict["CreationDate"] as? Date { info.created = shortDateString(d) }
+        let devices = dict["ProvisionedDevices"] as? [String] ?? []
+        info.devices = devices.count
+        info.allDevices = dict["ProvisionsAllDevices"] as? Bool ?? false
+        let ent = dict["Entitlements"] as? [String: Any] ?? [:]
+        info.appId = ent["application-identifier"] as? String ?? ""
+        if let dot = info.appId.firstIndex(of: ".") {
+            info.bundleId = String(info.appId[info.appId.index(after: dot)...])
         }
-        return (name, bundle, team, expire, devices)
+        info.canDebug = (ent["get-task-allow"] as? Bool) ?? false
+        info.entitlements = entitlementLines(ent)
+        return info
     }
 }
 

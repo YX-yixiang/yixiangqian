@@ -581,8 +581,17 @@ final class AppState: ObservableObject {
         return res.user
     }
 
-    func loginAccount(username: String, password: String) async throws -> UserPayload {
-        let res: RegisterResult = try await api.post("/api/v1/account/login", body: [
+    /// 修改账号名 / 换绑 QQ 邮箱
+    func updateAccount(username: String, qqEmail: String) async throws -> UserPayload {
+        let res: AccountUpdateResult = try await api.post("/api/v1/account/update", body: [
+            "username": username,
+            "qq_email": qqEmail,
+        ])
+        user = res.user
+        return res.user
+    }
+
+    func loginAccount(username: String, password: String) async throws -> UserPayload {        let res: RegisterResult = try await api.post("/api/v1/account/login", body: [
             "username": username,
             "password": password,
             "idfv": DeviceInfo.idfv,

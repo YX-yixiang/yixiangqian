@@ -70,6 +70,10 @@ struct RegisterResult: Decodable {
     let user: UserPayload
 }
 
+struct AccountUpdateResult: Decodable {
+    let user: UserPayload
+}
+
 // MARK: - 证书
 
 struct CertItem: Decodable, Identifiable {

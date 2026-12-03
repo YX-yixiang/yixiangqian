@@ -18,6 +18,7 @@ struct MeView: View {
     @State private var showUdidHelp = false
     @State private var showManualUdid = false
     @State private var showCert = false
+    @State private var showAccountEdit = false
     @State private var manualUdid = ""
 
     @State private var showAbout = false
@@ -71,6 +72,7 @@ struct MeView: View {
         .sheet(isPresented: $showUdidHelp) { udidHelpSheet }
         .sheet(isPresented: $showManualUdid) { manualUdidSheet }
         .sheet(isPresented: $showCert) { CertView() }
+        .sheet(isPresented: $showAccountEdit) { AccountEditView() }
         .overlay { if showWechat { wechatCard } }
         .task {
             await state.refreshMe()
@@ -98,7 +100,9 @@ struct MeView: View {
 
     private var accountCard: some View {
         Button {
-            if !state.isRegistered {
+            if state.isRegistered {
+                showAccountEdit = true
+            } else {
                 state.requestAuth(reason: "注册账号后才能获取 UDID 和使用签名")
             }
         } label: {
@@ -134,7 +138,9 @@ struct MeView: View {
                 }
                 Spacer(minLength: 8)
                 if state.isRegistered {
-                    Image(systemName: "checkmark.seal.fill").foregroundColor(Brand.green)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(Brand.textMuted)
                 } else {
                     Text("去注册")
                         .font(.system(size: 12, weight: .semibold))
@@ -1209,3 +1215,119 @@ struct AccountView: View {
     }
 }
 
+
+
+// MARK: - 账号资料（改账号名 / 换绑 QQ 邮箱）
+
+struct AccountEditView: View {
+    @EnvironmentObject private var state: AppState
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var username = ""
+    @State private var email = ""
+    @State private var busy = false
+    @State private var errorText: String?
+
+    private var hasChange: Bool {
+        let u = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let m = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (u != (state.user?.username ?? "")) || (m != (state.user?.qqEmail ?? ""))
+    }
+
+    var body: some View {
+        AppNavigation {
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("账号资料")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundColor(Brand.textPrimary)
+                        Text("账号名用于登录，QQ 邮箱用于找回账号。修改后立即生效。")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(Brand.textMuted)
+                    }
+                    .brandCard(padding: 14)
+
+                    VStack(alignment: .leading, spacing: 12) {
+                        field(title: "账号名", placeholder: "3-20 位字母、数字或下划线", text: $username, keyboard: .default)
+                        field(title: "QQ 邮箱", placeholder: "例如 123456@qq.com", text: $email, keyboard: .emailAddress)
+                    }
+                    .brandCard(padding: 14)
+
+                    if let errorText {
+                        Text(errorText)
+                            .font(.system(size: 12))
+                            .foregroundColor(Brand.red)
+                    }
+
+                    PrimaryButton(
+                        title: busy ? "保存中…" : "保存修改",
+                        systemImage: "checkmark.circle.fill",
+                        enabled: hasChange && !busy,
+                        loading: busy
+                    ) {
+                        save()
+                    }
+                }
+                .padding(18)
+            }
+            .background(Brand.bgGradient.ignoresSafeArea())
+            .navigationTitle("账号资料")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { dismiss() }.foregroundColor(Brand.cyan)
+                }
+            }
+        }
+        .onAppear {
+            username = state.user?.username ?? ""
+            email = state.user?.qqEmail ?? ""
+        }
+    }
+
+    private func field(title: String, placeholder: String, text: Binding<String>, keyboard: UIKeyboardType) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.system(size: 12.5))
+                .foregroundColor(Brand.textSecond)
+            TextField(placeholder, text: text)
+                .keyboardType(keyboard)
+                .autocapitalization(.none)
+                .disableAutocorrection(true)
+                .font(.system(size: 14))
+                .padding(12)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Brand.cardLight)
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Brand.stroke, lineWidth: 1))
+                )
+        }
+    }
+
+    private func save() {
+        let name = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty, !(name.count >= 3 && name.count <= 20) {
+            errorText = "账号需为 3-20 位字母、数字或下划线"
+            return
+        }
+        if !mail.isEmpty, !mail.contains("@") {
+            errorText = "请填写正确的 QQ 邮箱"
+            return
+        }
+        errorText = nil
+        busy = true
+        Task {
+            do {
+                _ = try await state.updateAccount(username: name, qqEmail: mail)
+                state.showToast(.init(text: "账号资料已保存", isError: false))
+                busy = false
+                dismiss()
+            } catch {
+                busy = false
+                errorText = error.localizedDescription
+            }
+        }
+    }
+}

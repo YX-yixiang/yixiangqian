@@ -305,7 +305,6 @@ struct ToolsView: View {
     // MARK: 工具定义
 
     static let tools: [ToolItem] = [
-        ToolItem(title: "账户信息", icon: "person.crop.circle", color: Color(hex: 0xF2C14E), kind: .activation),
         ToolItem(title: "资讯信息", icon: "megaphone.fill", color: Color(hex: 0xFF8A4C), kind: .news),
         ToolItem(title: "UDID 检测", icon: "number.circle.fill", color: Color(hex: 0x2F6BFF), kind: .udid),
         ToolItem(title: "系统信息", icon: "info.circle.fill", color: Color(hex: 0xB05CF0), kind: .system),
@@ -343,6 +342,7 @@ struct ToolSheet: View {
     @ObservedObject private var udidFetcher = UdidFetcher.shared
     @ObservedObject private var localCerts = LocalCertStore.shared
     @State private var deviceLookup: DeviceLookupPayload?
+    @State private var expandedCerts: Set<String> = []
 
     var body: some View {
         AppNavigation {
@@ -530,12 +530,50 @@ struct ToolSheet: View {
                             Spacer()
                             TagView(text: certStatus(c), color: certStatusColor(c))
                         }
+                        sectionTitle("证书信息")
+                        InfoRow(label: "证书类型", value: c.typeText)
                         InfoRow(label: "Bundle ID", value: c.bundleId.isEmpty ? "未读到" : c.bundleId, mono: true)
                         InfoRow(label: "Team ID", value: c.teamId.isEmpty ? "—" : c.teamId, mono: true)
+                        if let teamName = c.teamName, !teamName.isEmpty {
+                            InfoRow(label: "团队名称", value: teamName)
+                        }
+                        InfoRow(label: "生效时间", value: (c.notBefore?.isEmpty == false) ? c.notBefore! : "—")
                         InfoRow(label: "到期时间", value: c.expireAt.isEmpty ? "—" : c.expireAt)
-                        InfoRow(label: "设备白名单", value: c.deviceCount == 0 ? "不限设备（企业证书）" : "\(c.deviceCount) 台")
+                        InfoRow(label: "设备白名单", value: (c.allDevices == true) ? "不限设备（企业证书）" : "\(c.deviceCount) 台")
+                        if let serial = c.serialNumber, !serial.isEmpty {
+                            InfoRow(label: "证书序列号", value: serial, mono: true)
+                        }
+                        if let uuid = c.profileUuid, !uuid.isEmpty {
+                            InfoRow(label: "描述文件 UUID", value: uuid, mono: true)
+                        }
                         InfoRow(label: "p12 文件", value: c.hasP12 ? "已导入" : "缺失")
                         InfoRow(label: "描述文件", value: c.hasProfile ? "已导入" : "缺失（需补描述文件）")
+
+                        if let ents = c.entitlements, !ents.isEmpty {
+                            Divider().opacity(0.35)
+                            sectionTitle("证书权限（\(ents.count) 项）")
+                            let expanded = expandedCerts.contains(c.id)
+                            let shown = expanded ? ents : Array(ents.prefix(4))
+                            ForEach(shown, id: \.self) { line in
+                                HStack(alignment: .top, spacing: 6) {
+                                    Circle().fill(Brand.green.opacity(0.7))
+                                        .frame(width: 4, height: 4).padding(.top, 6)
+                                    Text(line)
+                                        .font(.system(size: 11.5))
+                                        .foregroundColor(Brand.textSecond)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Spacer(minLength: 0)
+                                }
+                            }
+                            if ents.count > 4 {
+                                Button(expanded ? "收起权限" : "查看全部 \(ents.count) 项权限") {
+                                    if expanded { expandedCerts.remove(c.id) } else { expandedCerts.insert(c.id) }
+                                }
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(Brand.cyan)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
                     }
                     .brandCard(padding: 14)
                 }
@@ -589,7 +627,10 @@ struct ToolSheet: View {
         case .cardShop:
             CardShopView()
 
-        case .sslConfig, .webdav:
+        case .sslConfig:
+            P12MobileConfigToolView(sslMode: true)
+
+        case .webdav:
             Text(placeholderText)
                 .font(.system(size: 12.5)).foregroundColor(Brand.textSecond).lineSpacing(3)
                 .brandCard()
@@ -2760,6 +2801,9 @@ struct DevFormSheet: View {
 private struct P12MobileConfigToolView: View {
     @EnvironmentObject private var state: AppState
 
+    /// true = 工具页的「SSL 签名 MobileConfig」，走同一套 PKCS#7 签名，只是证书类型和文案不同
+    var sslMode: Bool = false
+
     @State private var configURL: URL?
     @State private var configName = "未选择"
     @State private var p12URL: URL?
@@ -2777,10 +2821,27 @@ private struct P12MobileConfigToolView: View {
         UTType(filenameExtension: "p12") ?? .data
     }
 
+    private var certTypes: [UTType] {
+        if sslMode, let pfx = UTType(filenameExtension: "pfx") {
+            return [p12Type, pfx]
+        }
+        return [p12Type]
+    }
+
+    private var introText: String {
+        sslMode
+            ? "用 SSL 域名证书（.p12 / .pfx，含私钥）给 .mobileconfig 描述文件做 PKCS#7 签名。签完的描述文件能按证书链校验，适合企业分发、HTTPS 安装页这类场景。"
+            : "用 p12 证书给 .mobileconfig 描述文件做 PKCS#7 签名。签名后文件可以被证书链校验，适合企业分发和自定义配置。"
+    }
+
+    private var p12Label: String {
+        sslMode ? "SSL 证书（.p12 / .pfx）" : "P12 证书"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 12) {
-                Text("用 p12 证书给 .mobileconfig 描述文件做 PKCS#7 签名。签名后文件可以被证书链校验，适合企业分发和自定义配置。")
+                Text(introText)
                     .font(.system(size: 12.5))
                     .foregroundColor(Brand.textSecond)
                     .lineSpacing(3)
@@ -2796,8 +2857,8 @@ private struct P12MobileConfigToolView: View {
                     }
                 }
 
-                fileRow(icon: "key.fill", color: Brand.orange, title: "P12 证书", value: p12Name, picked: p12URL != nil) {
-                    FilePickerCoordinator.present([p12Type]) { url in
+                fileRow(icon: "key.fill", color: Brand.orange, title: p12Label, value: p12Name, picked: p12URL != nil) {
+                    FilePickerCoordinator.present(certTypes) { url in
                         guard let url else { return }
                         stage(url, ext: "p12") { local in
                             p12URL = local
