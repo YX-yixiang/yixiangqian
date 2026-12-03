@@ -940,7 +940,7 @@ struct RepoAppDetailSheet: View {
                     .font(.system(size: 13, weight: .medium))
                     .foregroundColor(Brand.textPrimary)
             }
-            Text("输入解锁码后会把本机 UDID 绑定到源站，刷新后即可下载；也可以到源站网页处理。")
+            Text("解锁码要用当前这个软件源发的码，输入后会把本机 UDID 登记到源站，刷新后即可下载；源站要求网页激活的，可以点下面「去源站网页处理」。")
                 .font(.system(size: 11.5))
                 .foregroundColor(Brand.textMuted)
                 .lineSpacing(3)
@@ -1002,19 +1002,18 @@ struct RepoAppDetailSheet: View {
         }
         unlocking = true
         Task {
-            do {
-                let res: UnlockCodeResult = try await APIClient.shared.post(
-                    "/api/v1/appstore/unlock",
-                    body: ["code": code, "udid": udid]
-                )
-                state.showToast(.init(text: res.message, isError: !res.ok))
-                if res.ok {
-                    unlockCode = ""
-                    onUnlocked?()
-                    dismiss()
+            // 码是哪个源发的就去哪个源兑换：先按当前源地址找它的解锁接口，找不到再回落到本站
+            var res = await RepoUnlockService.unlock(repoURL: repoURL, unlockPage: unlockURL, code: code, udid: udid)
+            if !res.ok, res.triedAll {
+                if let fallback = await RepoUnlockService.localFallback(code: code, udid: udid) {
+                    res = fallback
                 }
-            } catch {
-                state.showToast(.init(text: error.localizedDescription, isError: true))
+            }
+            state.showToast(.init(text: res.message, isError: !res.ok))
+            if res.ok {
+                unlockCode = ""
+                onUnlocked?()
+                dismiss()
             }
             unlocking = false
         }
@@ -1344,5 +1343,121 @@ final class RefreshBridgeView: UIView {
 
     func endRefreshing() {
         control?.endRefreshing()
+    }
+}
+
+// MARK: - 软件源解锁码兑换
+
+/// 解锁码属于发码的那个源，必须找源站兑换。
+/// 各家源接口路径不统一，这里按「当前源地址 → 源站常见解锁接口」逐个试，只认成功的那次。
+enum RepoUnlockService {
+    struct Result {
+        var ok: Bool
+        var message: String
+        /// 所有地址都没给出可识别的回应（超时 / 404 / HTML），可以回落到本站接口再试一次
+        var triedAll: Bool = false
+    }
+
+    static func unlock(repoURL: String, unlockPage: String, code: String, udid: String) async -> Result {
+        var origins: [String] = []
+        func addOrigin(_ s: String) {
+            guard let u = URL(string: s), let scheme = u.scheme, let host = u.host, !host.isEmpty else { return }
+            var o = "\(scheme)://\(host)"
+            if let p = u.port { o += ":\(p)" }
+            if !origins.contains(o) { origins.append(o) }
+        }
+        addOrigin(repoURL)
+        addOrigin(unlockPage)
+
+        var endpoints: [String] = []
+        if unlockPage.hasPrefix("http://") || unlockPage.hasPrefix("https://") {
+            endpoints.append(unlockPage)
+        }
+        for o in origins {
+            for p in ["/api/v1/appstore/unlock", "/appstore/unlock", "/api/appstore/unlock", "/api/unlock"] {
+                let e = o + p
+                if !endpoints.contains(e) { endpoints.append(e) }
+            }
+        }
+
+        var lastMessage = ""
+        for e in endpoints.prefix(10) {
+            for form in [false, true] {
+                guard let r = await send(e, code: code, udid: udid, form: form) else { continue }
+                if r.ok {
+                    return Result(ok: true, message: r.message.isEmpty ? "解锁成功，正在刷新软件源" : r.message)
+                }
+                if !r.message.isEmpty { lastMessage = r.message }
+                if r.known { break }   // 源站已经明确拒绝，换写法重试同一地址没意义
+            }
+        }
+        let msg = lastMessage.isEmpty
+            ? "这个解锁码没有被源站接受：可能不是该软件源的码，或源站要求到网页上绑定设备。可以点「去源站网页处理」登记后再刷新。"
+            : lastMessage
+        return Result(ok: false, message: msg, triedAll: lastMessage.isEmpty)
+    }
+
+    /// 兜底：本站后台发的码（当前源也是本站时）
+    static func localFallback(code: String, udid: String) async -> Result? {
+        do {
+            let res: UnlockCodeResult = try await APIClient.shared.post(
+                "/api/v1/appstore/unlock",
+                body: ["code": code, "udid": udid]
+            )
+            return Result(ok: res.ok, message: res.message)
+        } catch {
+            return nil
+        }
+    }
+
+    private static func send(_ urlString: String, code: String, udid: String, form: Bool) async -> (ok: Bool, message: String, known: Bool)? {
+        guard let url = URL(string: urlString) else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 8
+        req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+        if form {
+            req.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+            req.httpBody = "code=\(esc(code))&udid=\(esc(udid))".data(using: .utf8)
+        } else {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: ["code": code, "udid": udid])
+        }
+        guard let result = try? await URLSession.shared.data(for: req) else { return nil }
+        let data = result.0
+        let resp = result.1
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            var ok = false
+            var known = false
+            var msg = ""
+            if let b = obj["ok"] as? Bool { ok = b; known = true }
+            if let b = obj["success"] as? Bool { ok = b; known = true }
+            if let b = obj["unlocked"] as? Bool { ok = b; known = true }
+            if let n = obj["code"] as? Int, !known { ok = (n == 0); known = true }
+            if let s = obj["message"] as? String, !s.isEmpty { msg = s }
+            if let s = obj["msg"] as? String, !s.isEmpty, msg.isEmpty { msg = s }
+            if let d = obj["data"] as? [String: Any] {
+                if let b = d["ok"] as? Bool { ok = b; known = true }
+                if let s = d["message"] as? String, msg.isEmpty { msg = s }
+            }
+            if known, status < 500 {
+                return (ok, msg, true)
+            }
+        }
+        let text = String(data: data, encoding: .utf8) ?? ""
+        if status == 200 {
+            if text.contains("解锁成功") || text.contains("已解锁") { return (true, "解锁成功", true) }
+            if text.contains("解锁码") && (text.contains("无效") || text.contains("不存在") || text.contains("已使用")) {
+                return (false, "", true)
+            }
+        }
+        return nil
+    }
+
+    private static func esc(_ s: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
     }
 }
