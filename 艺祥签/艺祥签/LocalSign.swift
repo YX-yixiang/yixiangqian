@@ -314,22 +314,68 @@ final class LocalCertStore: ObservableObject {
         var serial: String = ""
     }
 
-    /// 从 X.509 里取有效期 / 序列号
-    static func certDate(_ cert: SecCertificate, _ oid: CFString) -> Date? {
-        guard let dict = SecCertificateCopyValues(cert, [oid] as CFArray, nil) as? [String: Any],
-              let entry = dict[oid as String] as? [String: Any],
-              let value = entry[kSecPropertyKeyValue as String] as? Date else { return nil }
-        return value
+    struct DERTLV {
+        var tag: UInt8
+        var start: Int
+        var end: Int
+        var next: Int
     }
 
-    static func certSerial(_ cert: SecCertificate) -> String {
-        guard let dict = SecCertificateCopyValues(cert, [kSecOIDX509V1SerialNumber] as CFArray, nil) as? [String: Any],
-              let entry = dict[kSecOIDX509V1SerialNumber as String] as? [String: Any] else { return "" }
-        if let data = entry[kSecPropertyKeyValue as String] as? Data {
-            return data.map { String(format: "%02X", $0) }.joined()
+    /// 极简 DER 读取：SecCertificateCopyValues 只在 macOS 有，iOS 上只能自己读证书 DER
+    static func derNext(_ b: [UInt8], _ idx: inout Int) -> DERTLV? {
+        guard idx + 2 <= b.count else { return nil }
+        let tag = b[idx]; idx += 1
+        var len = Int(b[idx]); idx += 1
+        if len & 0x80 != 0 {
+            let n = len & 0x7f
+            guard n > 0, n <= 4, idx + n <= b.count else { return nil }
+            len = 0
+            for _ in 0..<n { len = (len << 8) | Int(b[idx]); idx += 1 }
         }
-        if let text = entry[kSecPropertyKeyValue as String] as? String { return text }
-        return ""
+        guard len >= 0, idx + len <= b.count else { return nil }
+        let t = DERTLV(tag: tag, start: idx, end: idx + len, next: idx + len)
+        idx = idx + len
+        return t
+    }
+
+    static func derTime(_ b: [UInt8], _ t: DERTLV) -> Date? {
+        guard let s = String(bytes: b[t.start..<t.end], encoding: .ascii) else { return nil }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "UTC")
+        switch t.tag {
+        case 0x17: f.dateFormat = "yyMMddHHmmss'Z'"      // UTCTime
+        case 0x18: f.dateFormat = "yyyyMMddHHmmss'Z'"    // GeneralizedTime
+        default: return nil
+        }
+        return f.date(from: s)
+    }
+
+    /// 从 X.509 DER 里取序列号、生效时间、到期时间
+    static func certificateMeta(_ cert: SecCertificate) -> (serial: String, notBefore: Date?, notAfter: Date?) {
+        let b = [UInt8](SecCertificateCopyData(cert) as Data)
+        var i = 0
+        guard let outer = derNext(b, &i) else { return ("", nil, nil) }
+        var j = outer.start
+        guard let tbs = derNext(b, &j) else { return ("", nil, nil) }
+        var k = tbs.start
+        guard let first = derNext(b, &k) else { return ("", nil, nil) }
+        let serialTLV: DERTLV
+        if first.tag == 0xA0 {
+            guard let sn = derNext(b, &k) else { return ("", nil, nil) }
+            serialTLV = sn
+        } else {
+            serialTLV = first
+        }
+        var serial = b[serialTLV.start..<serialTLV.end].map { String(format: "%02X", $0) }.joined()
+        while serial.count > 2, serial.hasPrefix("00") { serial.removeFirst(2) }
+
+        _ = derNext(b, &k)              // signature algorithm
+        _ = derNext(b, &k)              // issuer
+        guard let validity = derNext(b, &k) else { return (serial, nil, nil) }
+        var v = validity.start
+        guard let nb = derNext(b, &v), let na = derNext(b, &v) else { return (serial, nil, nil) }
+        return (serial, derTime(b, nb), derTime(b, na))
     }
 
     static func parseP12(_ url: URL, password: String) throws -> P12Info {
@@ -369,14 +415,12 @@ final class LocalCertStore: ObservableObject {
             team = String(name[name.index(after: l)..<r])
         }
         var expire = ""
-        if let d = certDate(cert, kSecOIDX509V1ValidityNotAfter) {
-            expire = shortDateString(d)
-        }
         var notBefore = ""
-        if let d = certDate(cert, kSecOIDX509V1ValidityNotBefore) {
-            notBefore = shortDateString(d)
-        }
-        let serial = certSerial(cert)
+        var serial = ""
+        let meta = certificateMeta(cert)
+        if let d = meta.notAfter { expire = shortDateString(d) }
+        if let d = meta.notBefore { notBefore = shortDateString(d) }
+        serial = meta.serial
 
         if name.isEmpty { name = "本地证书" }
         return P12Info(name: name, teamId: team, expireAt: expire, notBefore: notBefore, serial: serial)
