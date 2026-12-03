@@ -58,7 +58,7 @@ struct CertView: View {
                     if certs.items.isEmpty {
                         EmptyStateView(icon: "checkmark.seal",
                                        title: "还没有本地证书",
-                                       subtitle: "点右上「导入证书」，选 .p12 + .mobileprovision 即可")
+                                       subtitle: "点「刷新拉取」按本机 UDID 自动拉取，或用「导入证书」手动选 .p12 + .mobileprovision")
                     } else {
                         ForEach(certs.items) { c in
                             certCard(c)
