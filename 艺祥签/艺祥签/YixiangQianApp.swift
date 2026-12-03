@@ -45,14 +45,28 @@ struct YixiangQianApp: App {
 
 enum InstallHelper {
     /// 通过 itms-services 拉起系统安装
-    static func install(_ installUrl: String, fallback plistUrl: String?) {
-        guard let url = URL(string: installUrl) else { return }
+    static func install(_ installUrl: String, fallback plistUrl: String?, completion: ((Bool) -> Void)? = nil) {
+        guard let url = URL(string: installUrl) else { completion?(false); return }
         UIApplication.shared.open(url, options: [:]) { ok in
             if !ok, let plist = plistUrl {
                 UIPasteboard.general.string = plist
                 NotificationCenter.default.post(name: .yxqInstallFallback, object: nil)
             }
+            completion?(ok)
         }
+    }
+
+    /// 依次尝试多个安装地址（本机回环 / 局域网），第一个能打开的就用
+    static func install(_ installUrls: [String], fallback plistUrl: String?) {
+        var rest = installUrls
+        func next() {
+            guard !rest.isEmpty else { return }
+            let one = rest.removeFirst()
+            install(one, fallback: plistUrl) { ok in
+                if !ok { next() }
+            }
+        }
+        next()
     }
 
     static func copy(_ text: String) {

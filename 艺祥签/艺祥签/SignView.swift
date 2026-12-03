@@ -346,44 +346,20 @@ struct SignView: View {
             ver = info.version
             title = info.name
         }
-        installViaServer(url, name: title, bundleId: bid.isEmpty ? "com.yxqsign.signed" : bid, version: ver)
+        installLocally(url, name: title, bundleId: bid.isEmpty ? "com.yxqsign.signed" : bid, version: ver)
     }
 
-    /// 安装统一走服务器中转：签好的 IPA 分片上传 → 服务器拼包 → https 的 itms-services 安装链接。
-    /// 本机 127.0.0.1 临时服务在部分设备上会被系统安装器拒绝（报"无法连接 127.0.0.1"），因此不再作为主通路，
-    /// 只有在服务器不可用时才回退到本机临时服务。
-    private func installViaServer(_ url: URL, name: String, bundleId: String, version: String) {
-        state.showToast(.init(text: "正在上传安装包…", isError: false))
-        var lastPct = -1
-        Task {
-            do {
-                let pub = try await APIClient.shared.publishSignedIPA(fileURL: url, name: name,
-                                                                     bundleId: bundleId, version: version) { p in
-                    let pct = Int(p * 100)
-                    guard pct >= lastPct + 20 || pct == 100 else { return }
-                    lastPct = pct
-                    DispatchQueue.main.async {
-                        state.showToast(.init(text: "正在上传安装包 \(pct)%", isError: false))
-                    }
-                }
-                await MainActor.run {
-                    state.showToast(.init(text: "已上传，正在唤起系统安装…", isError: false))
-                    InstallHelper.install(pub.installUrl, fallback: nil)
-                }
-            } catch {
-                await MainActor.run {
-                    state.showToast(.init(text: "服务器中转失败：\(error.localizedDescription)", isError: true))
-                    DeviceInstaller.shared.install(ipa: url, bundleId: bundleId, version: version, title: name) { outcome in
-                        switch outcome {
-                        case .started:
-                            state.showToast(.init(text: "已交给系统安装，回桌面看进度即可", isError: false))
-                        case .ota(let link):
-                            InstallHelper.install(link, fallback: nil)
-                        case .failed(let reason):
-                            state.showToast(.init(text: "安装没起来（\(reason)），可到「文件 → 已签名的 IPA」分享安装", isError: true))
-                        }
-                    }
-                }
+    /// 安装全程在本机完成：App 内起临时 HTTP 服务，系统安装器直接从这里取包，不经过任何服务器。
+    /// 先给局域网地址（部分系统版本拒绝 127.0.0.1 的 manifest），失败再退回回环地址。
+    private func installLocally(_ url: URL, name: String, bundleId: String, version: String) {
+        DeviceInstaller.shared.install(ipa: url, bundleId: bundleId, version: version, title: name) { outcome in
+            switch outcome {
+            case .started:
+                state.showToast(.init(text: "已交给系统安装，回桌面看进度即可", isError: false))
+            case .ota(let links):
+                InstallHelper.install(links, fallback: nil)
+            case .failed(let reason):
+                state.showToast(.init(text: "安装没起来（\(reason)），可到「文件 → 已签名的 IPA」分享安装", isError: true))
             }
         }
     }
@@ -1495,41 +1471,7 @@ struct SignOptionsSheet: View {
     }
 
     private func install(_ r: LocalSignResult) {
-        // 本机 127.0.0.1 临时服务会被系统安装器拒绝，改用服务器中转（分片上传 → https 安装链接）。
-        state.showToast(.init(text: "正在上传安装包…", isError: false))
-        var lastPct = -1
-        Task {
-            do {
-                let pub = try await APIClient.shared.publishSignedIPA(fileURL: r.ipa, name: r.name,
-                                                                     bundleId: r.bundleId, version: r.version) { p in
-                    let pct = Int(p * 100)
-                    guard pct >= lastPct + 20 || pct == 100 else { return }
-                    lastPct = pct
-                    DispatchQueue.main.async {
-                        state.showToast(.init(text: "正在上传安装包 \(pct)%", isError: false))
-                    }
-                }
-                await MainActor.run {
-                    state.showToast(.init(text: "已上传，正在唤起系统安装…", isError: false))
-                    InstallHelper.install(pub.installUrl, fallback: nil)
-                }
-            } catch {
-                await MainActor.run {
-                    state.showToast(.init(text: "服务器中转失败：\(error.localizedDescription)", isError: true))
-                    DeviceInstaller.shared.install(ipa: r.ipa, bundleId: r.bundleId,
-                                                   version: r.version, title: r.name) { outcome in
-                        switch outcome {
-                        case .started:
-                            state.showToast(.init(text: "已交给系统安装，回桌面看进度即可", isError: false))
-                        case .ota(let link):
-                            InstallHelper.install(link, fallback: nil)
-                        case .failed(let reason):
-                            state.showToast(.init(text: "安装没起来（\(reason)），可到「文件 → 已签名的 IPA」分享安装", isError: true))
-                        }
-                    }
-                }
-            }
-        }
+        installLocally(r.ipa, name: r.name, bundleId: r.bundleId, version: r.version)
     }
 
     private func pickProfile(for cert: LocalCert) {

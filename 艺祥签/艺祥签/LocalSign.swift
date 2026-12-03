@@ -8,6 +8,7 @@
 import Foundation
 import SwiftUI
 import Compression
+import Darwin
 import Network
 import ObjectiveC
 import Security
@@ -1482,27 +1483,68 @@ final class LocalInstallServer {
 
     private var listener: NWListener?
     private var ipaURL: URL?
-    private var manifest = Data()
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
     private(set) var port: UInt16 = 0
+    private var bundleId = "com.yxqsign.signed"
+    private var version = "1.0"
+    private var title = "应用"
 
-    func installLink(ipa: URL, bundleId: String, version: String, title: String) -> URL? {
+    /// 起本机服务并返回两个安装链接：本机回环 + 局域网地址。
+    /// 部分系统版本会拒绝 127.0.0.1 的 manifest，局域网地址是它的替补。
+    func installLinks(ipa: URL, bundleId: String, version: String, title: String) -> (local: URL?, lan: URL?) {
         ipaURL = ipa
-        guard let p = start() else { return nil }
+        self.bundleId = bundleId
+        self.version = version
+        self.title = title
+        guard let p = start() else { return (nil, nil) }
         port = p
-        manifest = Self.makeManifest(port: p, bundleId: bundleId, version: version, title: title)
         keepAlive()
-        // manifest 地址必须整体百分号编码，否则系统安装器解析 query 时会把端口吃掉，变成连 80 端口，报「无法连接 127.0.0.1」
-        let manifestURL = "http://127.0.0.1:\(p)/app.plist"
+        let local = makeInstallURL(host: "127.0.0.1", port: p)
+        let lan = Self.wifiIPv4().flatMap { makeInstallURL(host: $0, port: p) }
+        return (local, lan)
+    }
+
+    private func makeInstallURL(host: String, port: UInt16) -> URL? {
+        let manifestURL = "http://\(host):\(port)/app.plist"
         var allowed = CharacterSet.alphanumerics
         allowed.insert(charactersIn: "-._~")
         let encoded = manifestURL.addingPercentEncoding(withAllowedCharacters: allowed) ?? manifestURL
         return URL(string: "itms-services://?action=download-manifest&url=\(encoded)")
     }
 
+    /// 本机 Wi-Fi 的 IPv4 地址（系统安装器能直接访问，不需要任何服务器）
+    static func wifiIPv4() -> String? {
+        var addrs: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&addrs) == 0, let head = addrs else { return nil }
+        defer { freeifaddrs(addrs) }
+        var found: String?
+        var ptr: UnsafeMutablePointer<ifaddrs>? = head
+        while let cur = ptr {
+            let flags = Int32(cur.pointee.ifa_flags)
+            if let sa = cur.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET),
+               (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 {
+                let name = String(cString: cur.pointee.ifa_name)
+                if name == "en0" || name == "en1" || name.hasPrefix("en") {
+                    var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count),
+                                   nil, 0, NI_NUMERICHOST) == 0 {
+                        let ip = String(cString: host)
+                        if ip.hasPrefix("192.") || ip.hasPrefix("10.") || ip.hasPrefix("172.") {
+                            found = ip
+                            break
+                        }
+                        if found == nil { found = ip }
+                    }
+                }
+            }
+            ptr = cur.pointee.ifa_next
+        }
+        return found
+    }
+
     /// 拉起系统安装前自测一次：本机端口必须真的能返回 manifest
-    func selfCheck(completion: @escaping (Bool) -> Void) {
-        guard port != 0, let u = URL(string: "http://127.0.0.1:\(port)/app.plist") else {
+    func selfCheck(host: String = "127.0.0.1", completion: @escaping (Bool) -> Void) {
+        guard port != 0, let u = URL(string: "http://\(host):\(port)/app.plist") else {
             completion(false)
             return
         }
@@ -1542,16 +1584,10 @@ final class LocalInstallServer {
         for candidate in UInt16(8700)...UInt16(8790) {
             guard let p = NWEndpoint.Port(rawValue: candidate) else { continue }
 
-            // 显式绑到 127.0.0.1（IPv4），避免只监听 IPv6 导致系统连 127.0.0.1 被拒
+            // 监听全部网卡：这样 127.0.0.1 和局域网 IP 都能访问，系统拒绝回环时可以换局域网地址
             let params = NWParameters.tcp
             params.allowLocalEndpointReuse = true
-            params.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host("127.0.0.1"), port: p)
-            var l = try? NWListener(using: params, on: p)
-            if l == nil {
-                let fallback = NWParameters.tcp
-                fallback.allowLocalEndpointReuse = true
-                l = try? NWListener(using: fallback, on: p)
-            }
+            let l = try? NWListener(using: params, on: p)
             guard let listener = l else { continue }
 
             var ready = false
@@ -1571,11 +1607,11 @@ final class LocalInstallServer {
         return nil
     }
 
-    private static func makeManifest(port: UInt16, bundleId: String, version: String, title: String) -> Data {
+    private static func makeManifest(host: String, port: UInt16, bundleId: String, version: String, title: String) -> Data {
         let dict: [String: Any] = [
             "items": [[
                 "assets": [["kind": "software-package",
-                            "url": "http://127.0.0.1:\(port)/app.ipa"]],
+                            "url": "http://\(host):\(port)/app.ipa"]],
                 "metadata": ["bundle-identifier": bundleId,
                              "bundle-version": version,
                              "kind": "software",
@@ -1621,7 +1657,13 @@ final class LocalInstallServer {
         }
 
         if path.contains("app.plist") {
-            let body = manifest
+            // manifest 里的 ipa 地址跟随本次请求的 Host：回环请求回环地址，局域网请求局域网地址
+            var host = "127.0.0.1"
+            for line in lines where line.lowercased().hasPrefix("host:") {
+                let v = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                if !v.isEmpty { host = v.split(separator: ":").first.map(String.init) ?? v }
+            }
+            let body = Self.makeManifest(host: host, port: port, bundleId: bundleId, version: version, title: title)
             let head = "HTTP/1.1 200 OK\r\nContent-Type: text/xml; charset=utf-8\r\nContent-Length: \(body.count)\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
             conn.send(content: Data(head.utf8), completion: .contentProcessed { _ in
                 if method == "HEAD" { conn.cancel(); return }
@@ -1711,8 +1753,8 @@ final class DeviceInstaller {
     enum Outcome {
         /// 已交给系统，安装进度由系统弹窗显示
         case started
-        /// 需要打开这个 itms-services 链接来装
-        case ota(String)
+        /// 需要打开这些 itms-services 链接来装（局域网地址在前，回环在后）
+        case ota([String])
         /// 两条路都不通，附带原因
         case failed(String)
     }
@@ -1727,15 +1769,20 @@ final class DeviceInstaller {
         let finish: (Outcome) -> Void = { o in DispatchQueue.main.async { completion(o) } }
         DispatchQueue.main.async { self.keepAlive() }
 
-        guard let link = LocalInstallServer.shared.installLink(ipa: ipa,
-                                                              bundleId: bundleId,
-                                                              version: version,
-                                                              title: title) else {
+        let links = LocalInstallServer.shared.installLinks(ipa: ipa,
+                                                          bundleId: bundleId,
+                                                          version: version,
+                                                          title: title)
+        var urls: [String] = []
+        // 局域网地址优先：部分系统版本直接拒绝 127.0.0.1 的 manifest
+        if let lan = links.lan { urls.append(lan.absoluteString) }
+        if let local = links.local { urls.append(local.absoluteString) }
+        guard !urls.isEmpty else {
             finish(.failed("本机安装服务启动失败"))
             return
         }
         LocalInstallServer.shared.selfCheck { ok in
-            if ok { finish(.ota(link.absoluteString)) }
+            if ok { finish(.ota(urls)) }
             else { finish(.failed("本机安装服务没有响应")) }
         }
     }
