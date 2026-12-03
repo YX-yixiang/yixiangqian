@@ -1471,7 +1471,18 @@ struct SignOptionsSheet: View {
     }
 
     private func install(_ r: LocalSignResult) {
-        installLocally(r.ipa, name: r.name, bundleId: r.bundleId, version: r.version)
+        // 全本机安装：App 内起临时 HTTP 服务，系统安装器直接取包（局域网优先，回环兜底），不经过任何服务器
+        DeviceInstaller.shared.install(ipa: r.ipa, bundleId: r.bundleId,
+                                       version: r.version, title: r.name) { outcome in
+            switch outcome {
+            case .started:
+                state.showToast(.init(text: "已交给系统安装，回桌面看进度即可", isError: false))
+            case .ota(let links):
+                InstallHelper.install(links, fallback: nil)
+            case .failed(let reason):
+                state.showToast(.init(text: "安装没起来（\(reason)），可到「文件 → 已签名的 IPA」分享安装", isError: true))
+            }
+        }
     }
 
     private func pickProfile(for cert: LocalCert) {
