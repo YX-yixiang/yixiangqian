@@ -358,6 +358,8 @@ struct SignView: View {
                 state.showToast(.init(text: "已交给系统安装，回桌面看进度即可", isError: false))
             case .ota(let links):
                 InstallHelper.install(links, fallback: nil)
+            case .needCA:
+            DeviceInstaller.presentTrustGuide()
             case .failed(let reason):
                 state.showToast(.init(text: "安装没起来（\(reason)），可到「文件 → 已签名的 IPA」分享安装", isError: true))
             }
@@ -1479,6 +1481,8 @@ struct SignOptionsSheet: View {
                 state.showToast(.init(text: "已交给系统安装，回桌面看进度即可", isError: false))
             case .ota(let links):
                 InstallHelper.install(links, fallback: nil)
+            case .needCA:
+            DeviceInstaller.presentTrustGuide()
             case .failed(let reason):
                 state.showToast(.init(text: "安装没起来（\(reason)），可到「文件 → 已签名的 IPA」分享安装", isError: true))
             }

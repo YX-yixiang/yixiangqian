@@ -1610,14 +1610,18 @@ final class InstallLog {
 }
 
 enum InstallLogPresenter {
-    static func present() {
+    static func topViewController() -> UIViewController? {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first,
               let window = scene.windows.first(where: { $0.isKeyWindow }) ?? scene.windows.first,
-              var top = window.rootViewController else { return }
+              var top = window.rootViewController else { return nil }
         while let p = top.presentedViewController { top = p }
-        guard !(top is InstallLogViewController) else { return }
+        return top
+    }
 
+    static func present() {
+        guard let top = topViewController() else { return }
+        guard !(top is InstallLogViewController) else { return }
         let vc = InstallLogViewController()
         vc.modalPresentationStyle = .pageSheet
         top.present(vc, animated: true)
@@ -1680,6 +1684,183 @@ final class InstallLogViewController: UIViewController {
     }
 }
 
+// MARK: - 本机安装证书（自建根 CA + 回环 HTTPS）
+//
+// 系统安装器（installd）要求 manifest 和 ipa 都走 HTTPS，且服务器证书必须是设备信任的。
+// 回环地址申请不到公共证书，所以自带一套：根 CA 通过描述文件装进设备（并开启完全信任），
+// 叶子证书只签给 127.0.0.1 / localhost，有效期十年，不需要联网续期。
+
+enum LocalInstallCerts {
+    static let p12Password = "yxq778899"
+
+    private static let caBase64 = "MIIDTTCCAjWgAwIBAgIUd48k8Os+mJ3ye/kUmv9ZTGDmQjEwDQYJKoZIhvcNAQELBQAwPTElMCMGA1UEAwwcWWl4aWFuZ3FpYW4gTG9jYWwgSW5zdGFsbCBDQTEUMBIGA1UECgwLWWl4aWFuZ3FpYW4wHhcNMjYxMjAyMTUxNjEyWhcNMzYxMTMwMTUxNjEyWjA9MSUwIwYDVQQDDBxZaXhpYW5ncWlhbiBMb2NhbCBJbnN0YWxsIENBMRQwEgYDVQQKDAtZaXhpYW5ncWlhbjCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAL3P7rPgzw/NNBP5ke6cDIBOopvIaB2FOpXmKInXoMVBxvoeCyxy0caGRdmHmVYEq6+AdEOwpUqQkB8xu0iHjkdyPLHwaxZV9tejHmOchctkA+8W06a3TuGSh+R1PrTWS80EyIA/NJG0h4H+LX5VVIDZdit8evMAq2T2hBrLdopCeULU2FOGXcIyqNxnnlxRfJGswxKDE6lKON0C74FA0d+5F3/0qN4N/xIN5BkBvd7I8cpzwUtw138sosnWBJm6dioHvdYZSIINvyjLiGZCSCku3OqrFD40OniZ0K9swbPZ5j7Vk7Fdd1OGMPvcstxXDmIRMosLU8nrqHA9zGgsgN8CAwEAAaNFMEMwEgYDVR0TAQH/BAgwBgEB/wIBADAOBgNVHQ8BAf8EBAMCAYYwHQYDVR0OBBYEFNbtFrAtvBW5dp19+UfcUKHD9U/2MA0GCSqGSIb3DQEBCwUAA4IBAQCGLhhCJqh8up+ad+SlioCn46Sms09MYCbgqCGPVOXTgcuJj4KK3jQmrHeiubI4CyWcTVNmR3RVNR/RyNNu+gNwL9vZaB+4L2D3Q2QqBpVVN9ydToOZgf82+QwS5Gsn8wKKU7ZRN4XE2+ArsC56kRScHbElhlxDy9Qp25LA/dc/32OTmiq5jm2a6OpvnCNC2SeLi7/fpgG7XMYHafnUl/9E20Sn4Q/0x6SxafIhxpw5fzGsanQ+YTko5VOQuE2dY/2nRnetctd9p6+lTC11Mu99qFI0313eELnz9cKOeG2B54HL8/UIGIb3uF1mzKeOCMRS8DcCv0Ved2vaTgnry9Jf"
+    private static let leafBase64 = "MIIDUTCCAjmgAwIBAgIUX1uHPJNKeCs5KQ6m+wOrG9l+nNUwDQYJKoZIhvcNAQELBQAwPTElMCMGA1UEAwwcWWl4aWFuZ3FpYW4gTG9jYWwgSW5zdGFsbCBDQTEUMBIGA1UECgwLWWl4aWFuZ3FpYW4wHhcNMjYxMjAyMTUxNjEyWhcNMzYxMTMwMTUxNjEyWjAUMRIwEAYDVQQDDAkxMjcuMC4wLjEwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCb9fUAPLsCO5siqRPQWFuFrUnvbCPA34TWI2O4JAChNrQi9RsCBdiiRvpbBwvmqfm+yqpVvmAP2VpCY22qhz83vJrjhkyZRgJ6Xj/LIsyEDy6vvswF80qSEkFe+hOF/QQFli9LhNpW9ngMGy60XKnaYm+4nx3Gnzb4dAT+Cr68nfinqvkpXz9C0jO6wEMri19h2tFiZKRI+46yYNpXIGiJnxGhFBXr6HUNH3dZJ0RehbO7g5+d251azRQOklO4roKrE4BLcYKIg0dXqkpe2i6LM+tfpKta8vpMDgGDVufpngYJEAer42gvEdghj6rIEniajnbrbZmg5Hbiu+ScAbgRAgMBAAGjcjBwMAwGA1UdEwEB/wQCMAAwGgYDVR0RBBMwEYcEfwAAAYIJbG9jYWxob3N0MBMGA1UdJQQMMAoGCCsGAQUFBwMBMA4GA1UdDwEB/wQEAwIFoDAfBgNVHSMEGDAWgBTW7RawLbwVuXadfflH3FChw/VP9jANBgkqhkiG9w0BAQsFAAOCAQEAc3NJ+L6khesx6aorL+kLfkP+07+/kAbla9MxqivNhK8IuuGNx6l8kk2kyyFTjawYZyRxedN7tYZdpA0phLurhfbh2IRUIa2TWtTrUUPCcNGF+tS+dVjclIjF08e/JcbRlgxOKaXQpeH7We2ZLynfD6Jjets7pbAC1EsCKSw1rmpPAzsSu6i/pslr5Ok+aSFSEDMuGGYxBdA4bk3QCQml8Trd0k/lAGRrVqzq/Wa8eIUFffre4D1k/AJ0xNh727K+zf6SB5/IpNtMVJXPKeG2cfkiL4KfTIs96A1Bo4czDMINyQuADdtnNOKW+0yQJYccENIJrnIvqLZlg4g8uv2WZw=="
+    private static let p12Base64 = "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"
+
+    static var caDER: Data { Data(base64Encoded: caBase64) ?? Data() }
+    private static var leafDER: Data { Data(base64Encoded: leafBase64) ?? Data() }
+
+    private static var cachedIdentity: SecIdentity?
+
+    /// 从内置 p12 取出「证书 + 私钥」，给 TLS 监听用
+    static func identity() -> SecIdentity? {
+        if let cached = cachedIdentity { return cached }
+        guard let p12 = Data(base64Encoded: p12Base64) else { return nil }
+        var items: CFArray?
+        let options: [String: Any] = [kSecImportExportPassphrase as String: p12Password]
+        guard SecPKCS12Import(p12 as CFData, options as CFDictionary, &items) == errSecSuccess,
+              let list = items as? [[String: Any]],
+              let first = list.first,
+              let raw = first[kSecImportItemIdentity as String] else { return nil }
+        let identity = raw as! SecIdentity
+        cachedIdentity = identity
+        return identity
+    }
+
+    /// 设备是否已经信任这套证书（装完描述文件并打开「完全信任」才是 true）
+    static func systemTrusted() -> Bool {
+        guard let leaf = SecCertificateCreateWithData(nil, leafDER as CFData) else { return false }
+        var trust: SecTrust?
+        guard SecTrustCreateWithCertificates(leaf as CFTypeRef,
+                                            SecPolicyCreateSSL(true, "127.0.0.1" as CFString),
+                                            &trust) == errSecSuccess,
+              let trust else { return false }
+        var error: CFError?
+        return SecTrustEvaluateWithError(trust, &error)
+    }
+
+    /// 给设备安装根证书用的描述文件
+    static func mobileConfig() -> Data {
+        let uuid1 = "A1B2C3D4-1111-4A2B-9C8D-000000000001"
+        let uuid2 = "A1B2C3D4-1111-4A2B-9C8D-000000000002"
+        let xml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>PayloadContent</key>
+            <array>
+                <dict>
+                    <key>PayloadCertificateFileName</key>
+                    <string>yixiangqian-local.cer</string>
+                    <key>PayloadContent</key>
+                    <data>\(caBase64)</data>
+                    <key>PayloadDescription</key>
+                    <string>艺祥签本机安装证书</string>
+                    <key>PayloadDisplayName</key>
+                    <string>艺祥签本机安装证书</string>
+                    <key>PayloadIdentifier</key>
+                    <string>com.yxqsign.local.ca</string>
+                    <key>PayloadType</key>
+                    <string>com.apple.security.root</string>
+                    <key>PayloadUUID</key>
+                    <string>\(uuid1)</string>
+                    <key>PayloadVersion</key>
+                    <integer>1</integer>
+                </dict>
+            </array>
+            <key>PayloadType</key>
+            <string>Configuration</string>
+            <key>PayloadIdentifier</key>
+            <string>com.yxqsign.local.profile</string>
+            <key>PayloadUUID</key>
+            <string>\(uuid2)</string>
+            <key>PayloadVersion</key>
+            <integer>1</integer>
+            <key>PayloadDisplayName</key>
+            <string>艺祥签本机安装证书</string>
+            <key>PayloadDescription</key>
+            <string>安装后在 设置-通用-关于本机-证书信任设置 里打开完全信任，艺祥签才能本机安装 IPA</string>
+            <key>PayloadOrganization</key>
+            <string>艺祥签</string>
+        </dict>
+        </plist>
+        """
+        return Data(xml.utf8)
+    }
+}
+
+/// 只用来把根证书描述文件递给 Safari 的极简 HTTP 服务（描述文件本身不能走未受信任的 HTTPS）
+final class TrustProfileServer {
+    static let shared = TrustProfileServer()
+
+    private var listener: NWListener?
+    private(set) var port: UInt16 = 0
+
+    func startURL() -> URL? {
+        if let l = listener, port != 0 {
+            l.cancel()
+            listener = nil
+        }
+        for candidate in UInt16(8890)...UInt16(8950) {
+            guard let p = NWEndpoint.Port(rawValue: candidate) else { continue }
+            let params = NWParameters.tcp
+            params.allowLocalEndpointReuse = true
+            params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: p)
+            guard let l = try? NWListener(using: params) else { continue }
+            var ready = false
+            l.stateUpdateHandler = { (st: NWListener.State) in
+                if case .ready = st { ready = true }
+            }
+            l.newConnectionHandler = { [weak self] conn in self?.handle(conn) }
+            l.start(queue: DispatchQueue.global(qos: .userInitiated))
+            let deadline = Date().addingTimeInterval(2)
+            while !ready && Date() < deadline { usleep(30_000) }
+            if ready {
+                listener = l
+                port = candidate
+                InstallLog.shared.add("证书安装页：http://127.0.0.1:\(candidate)/ca.mobileconfig")
+                return URL(string: "http://127.0.0.1:\(candidate)/ca.mobileconfig")
+            }
+            l.cancel()
+        }
+        InstallLog.shared.add("证书安装页启动失败")
+        return nil
+    }
+
+    func stop() {
+        listener?.cancel()
+        listener = nil
+        port = 0
+    }
+
+    private func handle(_ conn: NWConnection) {
+        conn.start(queue: DispatchQueue.global(qos: .userInitiated))
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, _, _ in
+            guard let self else { conn.cancel(); return }
+            let request = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            let path = request.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
+            if path.contains("ca.mobileconfig") {
+                let body = LocalInstallCerts.mobileConfig()
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-apple-aspen-config\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+                conn.send(content: Data(head.utf8), completion: .contentProcessed { _ in
+                    conn.send(content: body, completion: .contentProcessed { _ in conn.cancel() })
+                })
+            } else {
+                let body = Data("艺祥签本机安装证书：/ca.mobileconfig".utf8)
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+                conn.send(content: Data(head.utf8), completion: .contentProcessed { _ in
+                    conn.send(content: body, completion: .contentProcessed { _ in conn.cancel() })
+                })
+            }
+        }
+    }
+}
+
+/// 自测时自己认自己的证书（只用于本机连通性检查，不参与系统安装）
+final class LocalSelfCheckTrust: NSObject, URLSessionDelegate {
+    func urlSession(_ session: URLSession,
+                    didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
+    }
+}
+
 final class LocalInstallServer {
     static let shared = LocalInstallServer()
 
@@ -1708,7 +1889,7 @@ final class LocalInstallServer {
     }
 
     private func makeInstallURL(host: String, port: UInt16) -> URL? {
-        let manifestURL = "http://\(host):\(port)/app.plist"
+        let manifestURL = "https://\(host):\(port)/app.plist"
         var allowed = CharacterSet.alphanumerics
         allowed.insert(charactersIn: "-._~")
         let encoded = manifestURL.addingPercentEncoding(withAllowedCharacters: allowed) ?? manifestURL
@@ -1745,16 +1926,17 @@ final class LocalInstallServer {
         return found
     }
 
-    /// 拉起系统安装前自测一次：本机端口必须真的能返回 manifest
+    /// 拉起系统安装前自测一次：本机端口必须真的能返回 manifest（自测不校验系统信任，证书链自己认）
     func selfCheck(host: String = "127.0.0.1", completion: @escaping (Bool) -> Void) {
-        guard port != 0, let u = URL(string: "http://\(host):\(port)/app.plist") else {
+        guard port != 0, let u = URL(string: "https://\(host):\(port)/app.plist") else {
             completion(false)
             return
         }
         var req = URLRequest(url: u)
         req.timeoutInterval = 5
         req.cachePolicy = .reloadIgnoringLocalCacheData
-        URLSession.shared.dataTask(with: req) { data, resp, _ in
+        let session = URLSession(configuration: .ephemeral, delegate: LocalSelfCheckTrust(), delegateQueue: nil)
+        session.dataTask(with: req) { data, resp, _ in
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             let ok = code == 200 && (data?.count ?? 0) > 10
             DispatchQueue.main.async { completion(ok) }
@@ -1789,7 +1971,16 @@ final class LocalInstallServer {
 
             // 只监听回环：轻松签/锤子助手都是把服务绑在 localhost 上（GCDWebServerOption_BindToLocalhost），
             // 绑全网卡在 iOS 14+ 会牵扯「本地网络」权限，回环反而更稳。
-            let params = NWParameters.tcp
+            // 这里必须是 HTTPS：系统安装器只认 HTTPS + 受信任证书，纯 http 会在建连前就被拒掉。
+            let tcp = NWProtocolTCP.Options()
+            tcp.noDelay = true
+            let tls = NWProtocolTLS.Options()
+            if let identity = LocalInstallCerts.identity(), let secId = sec_identity_create(identity) {
+                sec_protocol_options_set_local_identity(tls.securityProtocolOptions, secId)
+            } else {
+                InstallLog.shared.add("TLS 证书加载失败：内置 p12 没取到")
+            }
+            let params = NWParameters(tls: tls, tcp: tcp)
             params.allowLocalEndpointReuse = true
             params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: p)
             let l = try? NWListener(using: params)
@@ -1816,7 +2007,7 @@ final class LocalInstallServer {
         let dict: [String: Any] = [
             "items": [[
                 "assets": [["kind": "software-package",
-                            "url": "http://\(host):\(port)/app.ipa"]],
+                            "url": "https://\(host):\(port)/app.ipa"]],
                 "metadata": ["bundle-identifier": bundleId,
                              "bundle-version": version,
                              "kind": "software",
@@ -1962,8 +2153,10 @@ final class DeviceInstaller {
     enum Outcome {
         /// 已交给系统，安装进度由系统弹窗显示
         case started
-        /// 需要打开这些 itms-services 链接来装（局域网地址在前，回环在后）
+        /// 需要打开这些 itms-services 链接来装（回环地址）
         case ota([String])
+        /// 系统还没信任本机安装证书，需要先装描述文件
+        case needCA
         /// 两条路都不通，附带原因
         case failed(String)
     }
@@ -1979,6 +2172,13 @@ final class DeviceInstaller {
         DispatchQueue.main.async { self.keepAlive() }
         InstallLog.shared.markAttempt()
         InstallLog.shared.add("开始安装：\(ipa.lastPathComponent)")
+
+        // 0) 系统安装器只认 HTTPS + 受信任证书，本机这套证书没被信任前，做什么都装不上
+        if !LocalInstallCerts.systemTrusted() {
+            InstallLog.shared.add("系统还没信任本机安装证书，先引导装证书")
+            finish(.needCA)
+            return
+        }
 
         // 1) 先走系统安装服务（轻松签就是这条）：把 IPA 直接交给 installd，不开端口、不经过任何服务器。
         //    接口不存在或没有权限时不会抛异常（ObjC 层已用 @try 包住），失败再退回本地 OTA。
@@ -2020,8 +2220,7 @@ final class DeviceInstaller {
     }
 
     /// 把签好的 ipa 解压到临时目录，取出 Payload/xxx.app —— 系统安装服务也能直接吃 .app 目录
-    private static func unpackAppPath(_ ipa: URL) -> String? {
-        let dir = FileManager.default.temporaryDirectory
+    private static func unpackAppPath(_ ipa: URL) -> String? {        let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("yxq-install-\(UUID().uuidString.prefix(8))")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         guard yxq_unzip(ipa.path, dir.path) == 0 else { return nil }
@@ -2045,6 +2244,35 @@ final class DeviceInstaller {
         guard bgTask != .invalid else { return }
         UIApplication.shared.endBackgroundTask(bgTask)
         bgTask = .invalid
+    }
+
+    /// 引导用户安装本机安装证书（根 CA 描述文件）
+    static func presentTrustGuide() {
+        let url = TrustProfileServer.shared.startURL()
+        guard let top = InstallLogPresenter.topViewController() else { return }
+        let alert = UIAlertController(
+            title: "先装一下「本机安装证书」",
+            message: """
+            系统安装器只接受 HTTPS，而且证书必须被这台设备信任，纯 http 的 127.0.0.1 会在建连前就被拒掉。
+
+            1. 点「去安装」，允许下载描述文件
+            2. 设置 → 已下载描述文件 → 安装（输锁屏密码）
+            3. 设置 → 通用 → 关于本机 → 证书信任设置 → 打开「艺祥签本机安装证书」的完全信任
+            4. 回到 App 重新点安装
+
+            证书只签给 127.0.0.1，全程在本机，不经过任何服务器。
+            """,
+            preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "去安装", style: .default) { _ in
+            if let url {
+                UIApplication.shared.open(url)
+                InstallLog.shared.add("打开证书安装页 \(url.absoluteString)")
+            } else {
+                InstallLog.shared.add("证书安装页没起来")
+            }
+        })
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        top.present(alert, animated: true)
     }
 }
 
