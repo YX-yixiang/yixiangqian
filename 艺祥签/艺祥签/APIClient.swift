@@ -437,4 +437,74 @@ final class APIClient {
             throw APIError.network(error.localizedDescription)
         }
     }
+
+    // MARK: - 本机签名包分片上传，换取 https 安装链接
+
+    /// 本机 127.0.0.1 临时服务被系统安装器拒绝时（"无法连接 127.0.0.1"）的保底通路：
+    /// 把签好的 IPA 按 2MB 分片传到服务器，服务器拼包后返回 https 的 itms-services 安装链接。
+    func publishSignedIPA(fileURL: URL, name: String, bundleId: String, version: String,
+                          progress: @escaping (Double) -> Void) async throws -> SignedPublish {
+        let attr = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
+        let size = (attr?[.size] as? NSNumber)?.int64Value ?? 0
+        guard size > 0 else { throw APIError.server("安装包读不到，请重新签名") }
+
+        let chunkSize = 2 * 1024 * 1024
+        let total = max(1, Int((size + Int64(chunkSize) - 1) / Int64(chunkSize)))
+        let uploadId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+
+        var done: SignedPublish?
+        for index in 0..<total {
+            let chunk = try handle.read(upToCount: chunkSize) ?? Data()
+            let boundary = "----YXQPart\(UUID().uuidString)"
+            var body = Data()
+            func field(_ key: String, _ value: String) {
+                let head = "--\(boundary)\r\nContent-Disposition: form-data; name=\"\(key)\"\r\n\r\n\(value)\r\n"
+                body.append(Data(head.utf8))
+            }
+            field("upload_id", uploadId)
+            field("index", String(index))
+            field("total", String(total))
+            field("name", name)
+            field("bundle_id", bundleId)
+            field("version", version)
+            body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"part\(index)\"\r\nContent-Type: application/octet-stream\r\n\r\n".utf8))
+            body.append(chunk)
+            body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+
+            var req = try makeRequest("/api/v1/sign/chunk", method: "POST", query: nil)
+            req.timeoutInterval = 180
+            req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+            let (data, resp) = try await URLSession.shared.upload(for: req, from: body)
+            if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+                throw APIError.server("服务器返回 \(http.statusCode)，安装包上传失败")
+            }
+            let ack: SignedChunkAck = try decode(SignedChunkAck.self, data: data)
+            progress(Double(index + 1) / Double(total))
+            if let url = ack.installUrl, !url.isEmpty {
+                done = SignedPublish(taskId: ack.taskId ?? 0,
+                                     installUrl: url,
+                                     plistUrl: ack.plistUrl ?? "")
+            }
+        }
+        guard let out = done else { throw APIError.server("服务器没有返回安装链接") }
+        mark(true)
+        return out
+    }
+}
+
+/// 分片上传的通用应答：中间片只回 received/total，最后一片才带 install_url
+struct SignedChunkAck: Decodable {
+    let received: Int?
+    let total: Int?
+    let taskId: Int?
+    let installUrl: String?
+    let plistUrl: String?
+}
+
+struct SignedPublish {
+    let taskId: Int
+    let installUrl: String
+    let plistUrl: String
 }

@@ -63,7 +63,6 @@ struct SourceView: View {
                         if showSearch {
                             searchBar
                         }
-                        sourceCard
                         noticeCard
                         sourceHint
                         categoryBar
@@ -243,21 +242,22 @@ struct SourceView: View {
     private var noticeCard: some View {
         let text = noticeText
         if !text.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .center, spacing: 8) {
                 HStack(spacing: 6) {
                     Image(systemName: "megaphone.fill")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundColor(Brand.accent)
-                    Text("源站公告")
+                    Text(noticeTitle)
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundColor(Brand.textPrimary)
-                    Spacer(minLength: 0)
                 }
+                .frame(maxWidth: .infinity, alignment: .center)
                 Text(text)
                     .font(.system(size: 11.5))
                     .foregroundColor(Brand.textSecond)
-                    .lineSpacing(3)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .lineSpacing(4)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity, alignment: .center)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(14)
@@ -267,6 +267,13 @@ struct SourceView: View {
                     .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Brand.stroke, lineWidth: 1))
             )
         }
+    }
+
+    private var noticeTitle: String {
+        if let n = repo?.name, !n.isEmpty {
+            return "\(n) · 源站公告"
+        }
+        return "源站公告"
     }
 
     private var noticeText: String {
