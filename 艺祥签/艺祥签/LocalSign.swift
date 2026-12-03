@@ -1506,10 +1506,12 @@ final class InstallAudioKeeper {
             let p = try AVAudioPlayer(contentsOf: url)
             p.numberOfLoops = -1
             p.prepareToPlay()
-            p.play()
+            let started = p.play()
             player = p
+            InstallLog.shared.add("静音保活：启动\(started ? "成功" : "失败")，isPlaying=\(p.isPlaying)，时长 \(String(format: "%.2f", p.duration))s")
         } catch {
             // 音频通道拿不到就算了，还有 beginBackgroundTask 兜一段
+            InstallLog.shared.add("静音保活：失败 \(error.localizedDescription)")
         }
         stopWork?.cancel()
         let w = DispatchWorkItem { [weak self] in self?.stop() }
@@ -1545,6 +1547,139 @@ final class InstallAudioKeeper {
     }
 }
 
+// MARK: - 安装诊断日志
+//
+// 安装这条路涉及「App 进后台 → 系统安装器来取包」，出问题时手机上看不到任何中间状态。
+// 这里把每一步记下来，回到 App 时自动弹出来，方便定位到底断在哪一环。
+
+final class InstallLog {
+    static let shared = InstallLog()
+
+    private var lines: [String] = []
+    private let lock = NSLock()
+    private var attempted = false
+    private var reportShown = false
+    private var wentBackground = false
+    private let formatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss.SSS"
+        return f
+    }()
+
+    private init() {
+        NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            self?.add("App 回到前台")
+            self?.maybeShowReport()
+        }
+        NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification,
+                                               object: nil, queue: .main) { _ in
+            InstallLog.shared.wentBackground = true
+            InstallLog.shared.add("App 进入后台")
+        }
+        NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification,
+                                               object: nil, queue: .main) { _ in
+            InstallLog.shared.add("App 失去活跃（一般是系统弹出安装确认）")
+        }
+    }
+
+    func add(_ text: String) {
+        let line = "\(formatter.string(from: Date()))  \(text)"
+        lock.lock()
+        lines.append(line)
+        if lines.count > 400 { lines.removeFirst(lines.count - 400) }
+        lock.unlock()
+        NSLog("[YXQInstall] %@", text)
+    }
+
+    func markAttempt() {
+        attempted = true
+        reportShown = false
+    }
+
+    var text: String {
+        lock.lock(); defer { lock.unlock() }
+        return lines.joined(separator: "\n")
+    }
+
+    private func maybeShowReport() {
+        guard attempted, !reportShown, wentBackground else { return }
+        reportShown = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { InstallLogPresenter.present() }
+    }
+}
+
+enum InstallLogPresenter {
+    static func present() {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first,
+              let window = scene.windows.first(where: { $0.isKeyWindow }) ?? scene.windows.first,
+              var top = window.rootViewController else { return }
+        while let p = top.presentedViewController { top = p }
+        guard !(top is InstallLogViewController) else { return }
+
+        let vc = InstallLogViewController()
+        vc.modalPresentationStyle = .pageSheet
+        top.present(vc, animated: true)
+    }
+}
+
+final class InstallLogViewController: UIViewController {
+    private let textView = UITextView()
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+
+        let title = UILabel()
+        title.translatesAutoresizingMaskIntoConstraints = false
+        title.text = "安装诊断日志"
+        title.font = .systemFont(ofSize: 17, weight: .semibold)
+
+        let copy = UIButton(type: .system)
+        copy.translatesAutoresizingMaskIntoConstraints = false
+        copy.setTitle("复制全部", for: .normal)
+        copy.addAction(UIAction { [weak self] _ in
+            UIPasteboard.general.string = InstallLog.shared.text
+            self?.showToast("已复制")
+        }, for: .touchUpInside)
+
+        let close = UIButton(type: .system)
+        close.translatesAutoresizingMaskIntoConstraints = false
+        close.setTitle("关闭", for: .normal)
+        close.addAction(UIAction { [weak self] _ in self?.dismiss(animated: true) }, for: .touchUpInside)
+
+        textView.translatesAutoresizingMaskIntoConstraints = false
+        textView.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        textView.text = InstallLog.shared.text
+        textView.isEditable = false
+        textView.alwaysBounceVertical = true
+        textView.backgroundColor = .secondarySystemBackground
+        textView.layer.cornerRadius = 10
+
+        view.addSubview(title)
+        view.addSubview(copy)
+        view.addSubview(close)
+        view.addSubview(textView)
+        NSLayoutConstraint.activate([
+            title.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+            title.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            close.centerYAnchor.constraint(equalTo: title.centerYAnchor),
+            close.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            copy.centerYAnchor.constraint(equalTo: title.centerYAnchor),
+            copy.trailingAnchor.constraint(equalTo: close.leadingAnchor, constant: -16),
+            textView.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 12),
+            textView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            textView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            textView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12)
+        ])
+    }
+
+    private func showToast(_ text: String) {
+        AppState.shared.showToast(.init(text: text, isError: false))
+    }
+}
+
 final class LocalInstallServer {
     static let shared = LocalInstallServer()
 
@@ -1567,8 +1702,9 @@ final class LocalInstallServer {
         port = p
         keepAlive()
         InstallAudioKeeper.shared.start()
-        let local = makeInstallURL(host: "localhost", port: p)
+        let local = makeInstallURL(host: "127.0.0.1", port: p)
         let lan = Self.wifiIPv4().flatMap { makeInstallURL(host: $0, port: p) }
+        InstallLog.shared.add("本地服务端口 \(p)；回环=\(local?.absoluteString ?? "无")；局域网=\(lan?.absoluteString ?? "无")")
         return (local, lan)
     }
 
@@ -1724,13 +1860,16 @@ final class LocalInstallServer {
             if pieces.count > 1 { rangeEnd = Int(pieces[1]) }
         }
 
+        var requestHost = "127.0.0.1"
+        for line in lines where line.lowercased().hasPrefix("host:") {
+            let v = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+            if !v.isEmpty { requestHost = v.split(separator: ":").first.map(String.init) ?? v }
+        }
+        InstallLog.shared.add("收到请求 \(method) \(path) host=\(requestHost)")
+
         if path.contains("app.plist") {
             // manifest 里的 ipa 地址跟随本次请求的 Host：回环请求回环地址，局域网请求局域网地址
-            var host = "127.0.0.1"
-            for line in lines where line.lowercased().hasPrefix("host:") {
-                let v = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                if !v.isEmpty { host = v.split(separator: ":").first.map(String.init) ?? v }
-            }
+            let host = requestHost
             let body = Self.makeManifest(host: host, port: port, bundleId: bundleId, version: version, title: title)
             let head = "HTTP/1.1 200 OK\r\nContent-Type: text/xml; charset=utf-8\r\nContent-Length: \(body.count)\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
             conn.send(content: Data(head.utf8), completion: .contentProcessed { _ in
@@ -1755,6 +1894,7 @@ final class LocalInstallServer {
         let to = max(from, min(end ?? (total - 1), total - 1))
         let length = to - from + 1
         let partial = start > 0 || end != nil
+        InstallLog.shared.add("开始发送 IPA：\(length)/\(total) 字节，range=\(partial ? "有" : "无")")
 
         var head = "HTTP/1.1 \(partial ? "206 Partial Content" : "200 OK")\r\n"
         head += "Content-Type: application/octet-stream\r\n"
@@ -1836,12 +1976,17 @@ final class DeviceInstaller {
                  completion: @escaping (Outcome) -> Void) {
         let finish: (Outcome) -> Void = { o in DispatchQueue.main.async { completion(o) } }
         DispatchQueue.main.async { self.keepAlive() }
+        InstallLog.shared.markAttempt()
+        InstallLog.shared.add("开始安装：\(ipa.lastPathComponent)")
 
         // 1) 先走系统安装服务（轻松签就是这条）：把 IPA 直接交给 installd，不开端口、不经过任何服务器。
         //    接口不存在或没有权限时不会抛异常（ObjC 层已用 @try 包住），失败再退回本地 OTA。
         DispatchQueue.global(qos: .userInitiated).async {
+            let appPath = Self.unpackAppPath(ipa)
+            InstallLog.shared.add("解压 .app：\(appPath ?? "失败")")
             var sysErr: NSString?
-            let handed = YXQSystemInstall(ipa.path, &sysErr)
+            let handed = YXQSystemInstall(ipa.path, appPath, &sysErr)
+            InstallLog.shared.add("系统安装服务：\(handed ? "已接受" : "失败") \(handed ? "" : (sysErr as String? ?? ""))")
             if handed {
                 DispatchQueue.main.async {
                     LocalInstallServer.shared.stop()
@@ -1852,7 +1997,7 @@ final class DeviceInstaller {
             }
             let sysReason = (sysErr as String?) ?? "未知"
 
-            // 2) 退回本机临时 HTTP 服务（localhost 优先，局域网地址兜底）
+            // 2) 退回本机临时 HTTP 服务（回环优先，局域网地址兜底）
             DispatchQueue.main.async {
                 let links = LocalInstallServer.shared.installLinks(ipa: ipa,
                                                                   bundleId: bundleId,
@@ -1861,7 +2006,8 @@ final class DeviceInstaller {
                 var urls: [String] = []
                 if let local = links.local { urls.append(local.absoluteString) }
                 if let lan = links.lan { urls.append(lan.absoluteString) }
-                LocalInstallServer.shared.selfCheck(host: "localhost") { ok in
+                LocalInstallServer.shared.selfCheck(host: "127.0.0.1") { ok in
+                    InstallLog.shared.add("本机自检：\(ok ? "通" : "不通")")
                     if ok, !urls.isEmpty {
                         finish(.ota(urls))
                     } else {
@@ -1870,6 +2016,20 @@ final class DeviceInstaller {
                 }
             }
         }
+    }
+
+    /// 把签好的 ipa 解压到临时目录，取出 Payload/xxx.app —— 系统安装服务也能直接吃 .app 目录
+    private static func unpackAppPath(_ ipa: URL) -> String? {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yxq-install-\(UUID().uuidString.prefix(8))")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        guard yxq_unzip(ipa.path, dir.path) == 0 else { return nil }
+        let payload = dir.appendingPathComponent("Payload")
+        guard let items = try? FileManager.default.contentsOfDirectory(atPath: payload.path) else { return nil }
+        for name in items where name.hasSuffix(".app") {
+            return payload.appendingPathComponent(name).path
+        }
+        return nil
     }
 
     /// 安装期间别让 App 被挂起（本地服务要一直活着给系统下载）
