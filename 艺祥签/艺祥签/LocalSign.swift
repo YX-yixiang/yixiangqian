@@ -7,6 +7,7 @@
 
 import Foundation
 import SwiftUI
+import AVFoundation
 import Compression
 import Darwin
 import Network
@@ -1478,6 +1479,72 @@ final class LocalSigner {
 
 // MARK: - 本机安装（127.0.0.1 临时 HTTP 服务）
 
+// MARK: - 本机安装（本机临时 HTTP 服务）
+//
+// 关键点（对照轻松签的做法）：点「安装」后 App 会退到后台，系统安装器这时才去拉 manifest。
+// 普通 App 一进后台就被挂起，本地服务随之停摆，系统那边就报「无法连接 xxx」。
+// 轻松签能装，是因为它在 Info.plist 里申明了 audio 后台模式，安装期间循环播放一段静音音频来保活。
+// 这里同样做：安装期间播静音，让本地服务一直活着给系统下载。
+
+final class InstallAudioKeeper {
+    static let shared = InstallAudioKeeper()
+
+    private var player: AVAudioPlayer?
+    private var stopWork: DispatchWorkItem?
+
+    /// 开始保活（默认保持 4 分钟，足够系统下载完一个包）
+    func start(seconds: TimeInterval = 240) {
+        DispatchQueue.main.async { [weak self] in self?.begin(seconds: seconds) }
+    }
+
+    private func begin(seconds: TimeInterval) {
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default, options: [])
+            try session.setActive(true)
+            let url = try Self.silentWav()
+            let p = try AVAudioPlayer(contentsOf: url)
+            p.numberOfLoops = -1
+            p.prepareToPlay()
+            p.play()
+            player = p
+        } catch {
+            // 音频通道拿不到就算了，还有 beginBackgroundTask 兜一段
+        }
+        stopWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in self?.stop() }
+        stopWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: w)
+    }
+
+    func stop() {
+        stopWork?.cancel()
+        stopWork = nil
+        player?.stop()
+        player = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+    }
+
+    /// 现生成一段 2 秒静音 WAV，不依赖任何资源文件
+    private static func silentWav() throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("yxq_silence.wav")
+        if FileManager.default.fileExists(atPath: url.path) { return url }
+        let sampleRate: UInt32 = 8000
+        let dataSize: UInt32 = sampleRate * 2
+        var d = Data()
+        func le32(_ v: UInt32) { var x = v.littleEndian; withUnsafeBytes(of: &x) { d.append(contentsOf: $0) } }
+        func le16(_ v: UInt16) { var x = v.littleEndian; withUnsafeBytes(of: &x) { d.append(contentsOf: $0) } }
+        d.append(contentsOf: Array("RIFF".utf8)); le32(36 + dataSize)
+        d.append(contentsOf: Array("WAVE".utf8))
+        d.append(contentsOf: Array("fmt ".utf8)); le32(16); le16(1); le16(1)
+        le32(sampleRate); le32(sampleRate); le16(1); le16(8)
+        d.append(contentsOf: Array("data".utf8)); le32(dataSize)
+        d.append(Data(repeating: 128, count: Int(dataSize)))
+        try d.write(to: url)
+        return url
+    }
+}
+
 final class LocalInstallServer {
     static let shared = LocalInstallServer()
 
@@ -1489,8 +1556,8 @@ final class LocalInstallServer {
     private var version = "1.0"
     private var title = "应用"
 
-    /// 起本机服务并返回两个安装链接：本机回环 + 局域网地址。
-    /// 部分系统版本会拒绝 127.0.0.1 的 manifest，局域网地址是它的替补。
+    /// 起本机服务并返回安装链接：和轻松签一样用 localhost，局域网地址作为替补。
+    /// 点安装后 App 会进后台，所以同时开静音保活，别让本地服务被系统挂起。
     func installLinks(ipa: URL, bundleId: String, version: String, title: String) -> (local: URL?, lan: URL?) {
         ipaURL = ipa
         self.bundleId = bundleId
@@ -1499,7 +1566,8 @@ final class LocalInstallServer {
         guard let p = start() else { return (nil, nil) }
         port = p
         keepAlive()
-        let local = makeInstallURL(host: "127.0.0.1", port: p)
+        InstallAudioKeeper.shared.start()
+        let local = makeInstallURL(host: "localhost", port: p)
         let lan = Self.wifiIPv4().flatMap { makeInstallURL(host: $0, port: p) }
         return (local, lan)
     }
@@ -1775,25 +1843,29 @@ final class DeviceInstaller {
             var sysErr: NSString?
             let handed = YXQSystemInstall(ipa.path, &sysErr)
             if handed {
+                DispatchQueue.main.async {
+                    LocalInstallServer.shared.stop()
+                    InstallAudioKeeper.shared.stop()
+                }
                 finish(.started)
                 return
             }
             let sysReason = (sysErr as String?) ?? "未知"
 
-            // 2) 退回本机临时 HTTP 服务（局域网地址优先，回环地址兜底）
+            // 2) 退回本机临时 HTTP 服务（localhost 优先，局域网地址兜底）
             DispatchQueue.main.async {
                 let links = LocalInstallServer.shared.installLinks(ipa: ipa,
                                                                   bundleId: bundleId,
                                                                   version: version,
                                                                   title: title)
                 var urls: [String] = []
-                if let lan = links.lan { urls.append(lan.absoluteString) }
                 if let local = links.local { urls.append(local.absoluteString) }
-                LocalInstallServer.shared.selfCheck { ok in
+                if let lan = links.lan { urls.append(lan.absoluteString) }
+                LocalInstallServer.shared.selfCheck(host: "localhost") { ok in
                     if ok, !urls.isEmpty {
                         finish(.ota(urls))
                     } else {
-                        finish(.failed("系统安装接口 \(sysReason)；本地安装服务也没起来"))
+                        finish(.failed("本机安装服务没起来（系统接口原因：\(sysReason)）"))
                     }
                 }
             }
