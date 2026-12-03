@@ -251,6 +251,10 @@ struct FilesView: View {
             let staged = try FileInbox.stage(raw)
             switch target {
             case .ipa:
+                if staged.pathExtension.lowercased() == "zip", try unpackArchive(staged) {
+                    try? FileManager.default.removeItem(at: staged)
+                    return
+                }
                 guard staged.pathExtension.lowercased() == "ipa" else {
                     state.showToast(.init(text: "请选择 .ipa 文件", isError: true))
                     return
@@ -265,12 +269,74 @@ struct FilesView: View {
                 try? FileManager.default.removeItem(at: staged)
                 state.showToast(.init(text: "插件已保存到 Tweaks", isError: false))
             case .anyFile:
+                // 压缩包先拆开看看：证书包（p12 + 描述文件）进证书库，IPA 进应用库
+                if staged.pathExtension.lowercased() == "zip", try unpackArchive(staged) {
+                    try? FileManager.default.removeItem(at: staged)
+                    return
+                }
                 try FileInbox.moveToImported(staged, name: raw.lastPathComponent)
                 state.showToast(.init(text: "已保存到「导入的文件」", isError: false))
             }
         } catch {
             state.showToast(.init(text: "导入失败：\(error.localizedDescription)", isError: true))
         }
+    }
+
+    /// 导入的压缩包自动拆包：证书包自动进证书库，IPA 自动进应用库，不再当普通文件扔着
+    private func unpackArchive(_ zip: URL) throws -> Bool {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("unpack-\(UUID().uuidString.prefix(8))")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        guard yxq_unzip(zip.path, dir.path) == 0 else { return false }
+
+        var p12: URL?
+        var prov: URL?
+        var ipa: URL?
+        if let en = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: nil) {
+            for case let u as URL in en {
+                switch u.pathExtension.lowercased() {
+                case "p12": if p12 == nil { p12 = u }
+                case "mobileprovision": if prov == nil { prov = u }
+                case "ipa": if ipa == nil { ipa = u }
+                default: break
+                }
+            }
+        }
+
+        if let p12, let prov {
+            askCertPassword(p12: p12, prov: prov)
+            return true
+        }
+        if let ipa {
+            try PendingAppStore.shared.add(fileURL: ipa,
+                                           name: ipa.deletingPathExtension().lastPathComponent,
+                                           bundleId: "", version: "1.0",
+                                           size: FileInbox.size(of: ipa), icon: "", origin: "local")
+            state.showToast(.init(text: "压缩包里的 IPA 已加入「应用」", isError: false))
+            return true
+        }
+        return false
+    }
+
+    private func askCertPassword(p12: URL, prov: URL) {
+        guard let top = InstallLogPresenter.topViewController() else { return }
+        let alert = UIAlertController(
+            title: "证书密码",
+            message: "压缩包里找到了 p12 和描述文件，输入 p12 密码后直接导入证书库（留空按 1 试）",
+            preferredStyle: .alert)
+        alert.addTextField { $0.placeholder = "p12 密码" }
+        alert.addAction(UIAlertAction(title: "导入", style: .default) { _ in
+            let pw = alert.textFields?.first?.text ?? ""
+            do {
+                let cert = try LocalCertStore.shared.importCert(p12: p12, prov: prov,
+                                                                password: pw.isEmpty ? "1" : pw)
+                self.state.showToast(.init(text: "证书已导入：\(cert.name)", isError: false))
+            } catch {
+                self.state.showToast(.init(text: "导入失败：\(error.localizedDescription)", isError: true))
+            }
+        })
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        top.present(alert, animated: true)
     }
 
     // MARK: 数据

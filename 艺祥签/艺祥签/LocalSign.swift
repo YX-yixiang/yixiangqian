@@ -2150,6 +2150,24 @@ final class LocalInstallServer {
 final class DeviceInstaller {
     static let shared = DeviceInstaller()
 
+    private var pending: (ipa: URL, bundleId: String, version: String, title: String, completion: (Outcome) -> Void)?
+
+    private init() {
+        // 用户去设置里装完证书、打开完全信任回到 App 时，自动把刚才那次安装接上
+        NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            self?.resumeIfReady()
+        }
+    }
+
+    private func resumeIfReady() {
+        guard let task = pending, LocalInstallCerts.systemTrusted() else { return }
+        pending = nil
+        InstallLog.shared.add("证书已信任，自动继续安装")
+        install(ipa: task.ipa, bundleId: task.bundleId, version: task.version,
+                title: task.title, completion: task.completion)
+    }
+
     enum Outcome {
         /// 已交给系统，安装进度由系统弹窗显示
         case started
@@ -2176,6 +2194,7 @@ final class DeviceInstaller {
         // 0) 系统安装器只认 HTTPS + 受信任证书，本机这套证书没被信任前，做什么都装不上
         if !LocalInstallCerts.systemTrusted() {
             InstallLog.shared.add("系统还没信任本机安装证书，先引导装证书")
+            pending = (ipa, bundleId, version, title, completion)
             finish(.needCA)
             return
         }
@@ -2251,19 +2270,14 @@ final class DeviceInstaller {
         let url = TrustProfileServer.shared.startURL()
         guard let top = InstallLogPresenter.topViewController() else { return }
         let alert = UIAlertController(
-            title: "先装一下「本机安装证书」",
+            title: "装一次本机安装证书",
             message: """
-            系统安装器只接受 HTTPS，而且证书必须被这台设备信任，纯 http 的 127.0.0.1 会在建连前就被拒掉。
+            系统安装器只接受 HTTPS，并且证书要被这台设备信任，所以第一次要先装一张本机证书（十年有效，只签给 127.0.0.1，不联网、不经过服务器）。
 
-            1. 点「去安装」，允许下载描述文件
-            2. 设置 → 已下载描述文件 → 安装（输锁屏密码）
-            3. 设置 → 通用 → 关于本机 → 证书信任设置 → 打开「艺祥签本机安装证书」的完全信任
-            4. 回到 App 重新点安装
-
-            证书只签给 127.0.0.1，全程在本机，不经过任何服务器。
+            顺序：下载描述文件 → 设置里安装（输锁屏密码）→ 打开证书信任 → 回到这里会自动继续安装。
             """,
             preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "去安装", style: .default) { _ in
+        alert.addAction(UIAlertAction(title: "下载描述文件", style: .default) { _ in
             if let url {
                 UIApplication.shared.open(url)
                 InstallLog.shared.add("打开证书安装页 \(url.absoluteString)")
@@ -2271,8 +2285,24 @@ final class DeviceInstaller {
                 InstallLog.shared.add("证书安装页没起来")
             }
         })
-        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "打开信任设置", style: .default) { _ in
+            Self.openSettings("App-Prefs:root=General&path=About/CertificateTrustSettings")
+        })
+        alert.addAction(UIAlertAction(title: "关闭", style: .cancel))
         top.present(alert, animated: true)
+    }
+
+    /// 直接跳到系统设置里的对应页面（装完描述文件后不用一层层点）
+    static func openSettings(_ raw: String) {
+        guard let url = URL(string: raw) else { return }
+        UIApplication.shared.open(url, options: [:]) { ok in
+            if !ok {
+                // 新系统可能禁用了私有 scheme，退回设置首页
+                if let home = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(home)
+                }
+            }
+        }
     }
 }
 
