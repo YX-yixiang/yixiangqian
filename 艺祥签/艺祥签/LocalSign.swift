@@ -1861,10 +1861,241 @@ final class LocalSelfCheckTrust: NSObject, URLSessionDelegate {
     }
 }
 
+/// 极简回环 HTTP 服务：直接用 BSD socket 绑 127.0.0.1 和 ::1。
+/// 之前用 NWListener + requiredLocalEndpoint(loopback)，监听器有可能压根没起来，
+/// 现象就是系统安装器「无法连接」、而日志里一条请求都没有。这里 bind 是否成功当场可见。
+final class LoopbackHTTPServer {
+    var manifestBody: ((_ host: String) -> Data)?
+    var ipaURLProvider: (() -> URL?)?
+    var onRequest: ((String) -> Void)?
+
+    private var fds: [Int32] = []
+    private let lock = NSLock()
+    private(set) var port: UInt16 = 0
+    private(set) var requestCount = 0
+
+    func start(from: UInt16, to: UInt16) -> UInt16? {
+        stop()
+        for p in from...to {
+            var opened: [Int32] = []
+            if let a = Self.listen4(p) { opened.append(a) }
+            if let b = Self.listen6(p) { opened.append(b) }
+            guard !opened.isEmpty else { continue }
+            lock.lock()
+            fds = opened
+            port = p
+            lock.unlock()
+            for fd in opened { spawnAccept(fd) }
+            InstallLog.shared.add("本地服务就绪 127.0.0.1:\(p)（含 ::1）")
+            return p
+        }
+        return nil
+    }
+
+    func stop() {
+        lock.lock()
+        let list = fds
+        fds = []
+        port = 0
+        lock.unlock()
+        for fd in list { close(fd) }
+    }
+
+    // MARK: - 绑定
+
+    private static func listen4(_ p: UInt16) -> Int32? {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = p.bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard rc == 0, listen(fd, 32) == 0 else {
+            InstallLog.shared.add("绑 127.0.0.1:\(p) 失败 errno=\(errno)")
+            close(fd)
+            return nil
+        }
+        return fd
+    }
+
+    private static func listen6(_ p: UInt16) -> Int32? {
+        let fd = socket(AF_INET6, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in6()
+        addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        addr.sin6_family = sa_family_t(AF_INET6)
+        addr.sin6_port = p.bigEndian
+        addr.sin6_addr = in6addr_loopback
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+            }
+        }
+        guard rc == 0, listen(fd, 32) == 0 else {
+            close(fd)
+            return nil
+        }
+        return fd
+    }
+
+    // MARK: - 收发
+
+    private func spawnAccept(_ fd: Int32) {
+        let t = Thread { [weak self] in
+            while true {
+                let cfd = accept(fd, nil, nil)
+                if cfd < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                self?.serve(cfd)
+            }
+        }
+        t.stackSize = 512 * 1024
+        t.start()
+    }
+
+    private func serve(_ cfd: Int32) {
+        var one: Int32 = 1
+        setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        var rt = timeval(tv_sec: 15, tv_usec: 0)
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rt, socklen_t(MemoryLayout<timeval>.size))
+        var st = timeval(tv_sec: 60, tv_usec: 0)
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &st, socklen_t(MemoryLayout<timeval>.size))
+        defer { close(cfd) }
+
+        lock.lock(); requestCount += 1; lock.unlock()
+
+        var head = [UInt8]()
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while head.count < 65536 {
+            let n = recv(cfd, &buf, buf.count, 0)
+            if n <= 0 { return }
+            head.append(contentsOf: buf[0..<n])
+            if Self.hasHeaderEnd(head) { break }
+        }
+        guard !head.isEmpty else { return }
+
+        let text = String(decoding: head, as: UTF8.self)
+        let lines = text.components(separatedBy: "\r\n")
+        guard let first = lines.first else { return }
+        let parts = first.split(separator: " ")
+        let method = parts.isEmpty ? "GET" : String(parts[0]).uppercased()
+        let path = parts.count > 1 ? String(parts[1]) : "/"
+        var host = "localhost"
+        var rangeStart = 0
+        var rangeEnd: Int?
+        for line in lines.dropFirst() {
+            let low = line.lowercased()
+            if low.hasPrefix("host:") {
+                let v = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                if !v.isEmpty { host = String(v.split(separator: ":").first ?? "localhost") }
+            } else if low.hasPrefix("range:") {
+                let v = line.split(separator: "=", maxSplits: 1).last.map(String.init) ?? ""
+                let pieces = v.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+                rangeStart = Int(pieces.first ?? "") ?? 0
+                if pieces.count > 1 { rangeEnd = Int(pieces[1]) }
+            }
+        }
+        onRequest?("\(method) \(path) host=\(host)")
+
+        if path.contains("app.plist"), let body = manifestBody?(host) {
+            let h = "HTTP/1.1 200 OK\r\nContent-Type: text/xml; charset=utf-8\r\nContent-Length: \(body.count)\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+            guard sendAll(cfd, Data(h.utf8)) else { return }
+            if method != "HEAD" { _ = sendAll(cfd, body) }
+            return
+        }
+        if path.contains("app.ipa"), let url = ipaURLProvider?() {
+            sendFile(cfd, url: url, from: rangeStart, to: rangeEnd, headOnly: method == "HEAD")
+            return
+        }
+        let body = Data("not found".utf8)
+        let h = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        guard sendAll(cfd, Data(h.utf8)) else { return }
+        _ = sendAll(cfd, body)
+    }
+
+    private static func hasHeaderEnd(_ b: [UInt8]) -> Bool {
+        guard b.count >= 4 else { return false }
+        var i = b.count - 4
+        while i >= 0 {
+            if b[i] == 13, b[i + 1] == 10, b[i + 2] == 13, b[i + 3] == 10 { return true }
+            i -= 1
+        }
+        return false
+    }
+
+    private func sendAll(_ fd: Int32, _ data: Data) -> Bool {
+        let total = data.count
+        if total == 0 { return true }
+        var sent = 0
+        return data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            while sent < total {
+                let n = send(fd, base.advanced(by: sent), total - sent, 0)
+                if n <= 0 { return false }
+                sent += n
+            }
+            return true
+        }
+    }
+
+    private func sendFile(_ cfd: Int32, url: URL, from: Int, to: Int?, headOnly: Bool) {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let total = (attrs[.size] as? NSNumber)?.intValue, total > 0 else { return }
+        let start = max(0, min(from, total - 1))
+        let end = max(start, min(to ?? (total - 1), total - 1))
+        let length = end - start + 1
+        let partial = start > 0 || to != nil
+        var h = "HTTP/1.1 \(partial ? "206 Partial Content" : "200 OK")\r\n"
+        h += "Content-Type: application/octet-stream\r\n"
+        h += "Content-Length: \(length)\r\n"
+        h += "Accept-Ranges: bytes\r\n"
+        if partial { h += "Content-Range: bytes \(start)-\(end)/\(total)\r\n" }
+        h += "Connection: close\r\n\r\n"
+        InstallLog.shared.add("开始发送 IPA：\(length)/\(total) 字节，Range=\(partial ? "有" : "无")")
+        guard sendAll(cfd, Data(h.utf8)) else { return }
+        if headOnly { return }
+        let fd = open(url.path, O_RDONLY)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        _ = lseek(fd, off_t(start), SEEK_SET)
+        var left = length
+        var chunk = [UInt8](repeating: 0, count: 256 * 1024)
+        while left > 0 {
+            let want = min(left, chunk.count)
+            let n = read(fd, &chunk, want)
+            if n <= 0 { break }
+            var sent = 0
+            while sent < n {
+                let w = chunk.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Int in
+                    send(cfd, raw.baseAddress!.advanced(by: sent), n - sent, 0)
+                }
+                if w <= 0 { left = 0; break }
+                sent += w
+            }
+            if left == 0 { break }
+            left -= n
+        }
+        InstallLog.shared.add("IPA 发送结束，剩余 \(max(0, left)) 字节")
+    }
+}
+
 final class LocalInstallServer {
     static let shared = LocalInstallServer()
 
-    private var listener: NWListener?
+    private let server = LoopbackHTTPServer()
     private var ipaURL: URL?
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
     private(set) var port: UInt16 = 0
@@ -1872,24 +2103,36 @@ final class LocalInstallServer {
     private var version = "1.0"
     private var title = "应用"
 
-    /// 起本机服务并返回安装链接：和轻松签一样用 localhost，局域网地址作为替补。
+    /// 起本机服务并返回安装链接：和轻松签一样用 localhost + 纯 http。
     /// 点安装后 App 会进后台，所以同时开静音保活，别让本地服务被系统挂起。
     func installLinks(ipa: URL, bundleId: String, version: String, title: String) -> (local: URL?, lan: URL?) {
         ipaURL = ipa
         self.bundleId = bundleId
         self.version = version
         self.title = title
-        guard let p = start() else { return (nil, nil) }
+
+        server.manifestBody = { [weak self] host in
+            guard let self else { return Data() }
+            return Self.makeManifest(host: host, port: self.port, bundleId: self.bundleId,
+                                     version: self.version, title: self.title)
+        }
+        server.ipaURLProvider = { [weak self] in self?.ipaURL }
+        server.onRequest = { text in InstallLog.shared.add("收到请求 \(text)") }
+
+        guard let p = server.start(from: 8710, to: 8790) else {
+            InstallLog.shared.add("本地服务起不来：8710-8790 全被占用")
+            return (nil, nil)
+        }
         port = p
         keepAlive()
         InstallAudioKeeper.shared.start()
-        let local = makeInstallURL(host: "127.0.0.1", port: p)
+        let local = makeInstallURL(host: "localhost", port: p)
         InstallLog.shared.add("本地服务端口 \(p)；安装地址=\(local?.absoluteString ?? "无")")
         return (local, nil)
     }
 
     private func makeInstallURL(host: String, port: UInt16) -> URL? {
-        let manifestURL = "https://\(host):\(port)/app.plist"
+        let manifestURL = "http://\(host):\(port)/app.plist"
         var allowed = CharacterSet.alphanumerics
         allowed.insert(charactersIn: "-._~")
         let encoded = manifestURL.addingPercentEncoding(withAllowedCharacters: allowed) ?? manifestURL
@@ -1926,26 +2169,26 @@ final class LocalInstallServer {
         return found
     }
 
-    /// 拉起系统安装前自测一次：本机端口必须真的能返回 manifest（自测不校验系统信任，证书链自己认）
+    /// 拉起系统安装前自测一次：本机端口必须真的能返回 manifest
     func selfCheck(host: String = "127.0.0.1", completion: @escaping (Bool) -> Void) {
-        guard port != 0, let u = URL(string: "https://\(host):\(port)/app.plist") else {
+        guard port != 0, let u = URL(string: "http://\(host):\(port)/app.plist") else {
             completion(false)
             return
         }
         var req = URLRequest(url: u)
         req.timeoutInterval = 5
         req.cachePolicy = .reloadIgnoringLocalCacheData
-        let session = URLSession(configuration: .ephemeral, delegate: LocalSelfCheckTrust(), delegateQueue: nil)
-        session.dataTask(with: req) { data, resp, _ in
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            let ok = code == 200 && (data?.count ?? 0) > 10
+            let len = data?.count ?? 0
+            InstallLog.shared.add("自检 \(host):\(self?.port ?? 0) 状态=\(code) 长度=\(len)")
+            let ok = code == 200 && len > 10
             DispatchQueue.main.async { completion(ok) }
         }.resume()
     }
 
     func stop() {
-        listener?.cancel()
-        listener = nil
+        server.stop()
         endBackground()
     }
 
@@ -1964,50 +2207,11 @@ final class LocalInstallServer {
         bgTask = .invalid
     }
 
-    private func start() -> UInt16? {
-        stop()
-        for candidate in UInt16(8700)...UInt16(8790) {
-            guard let p = NWEndpoint.Port(rawValue: candidate) else { continue }
-
-            // 只监听回环：轻松签/锤子助手都是把服务绑在 localhost 上（GCDWebServerOption_BindToLocalhost），
-            // 绑全网卡在 iOS 14+ 会牵扯「本地网络」权限，回环反而更稳。
-            // 这里必须是 HTTPS：系统安装器只认 HTTPS + 受信任证书，纯 http 会在建连前就被拒掉。
-            let tcp = NWProtocolTCP.Options()
-            tcp.noDelay = true
-            let tls = NWProtocolTLS.Options()
-            if let identity = LocalInstallCerts.identity(), let secId = sec_identity_create(identity) {
-                sec_protocol_options_set_local_identity(tls.securityProtocolOptions, secId)
-            } else {
-                InstallLog.shared.add("TLS 证书加载失败：内置 p12 没取到")
-            }
-            let params = NWParameters(tls: tls, tcp: tcp)
-            params.allowLocalEndpointReuse = true
-            params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: p)
-            let l = try? NWListener(using: params)
-            guard let listener = l else { continue }
-
-            var ready = false
-            listener.stateUpdateHandler = { (st: NWListener.State) in
-                if case .ready = st { ready = true }
-            }
-            listener.newConnectionHandler = { [weak self] conn in self?.handle(conn) }
-            listener.start(queue: DispatchQueue.global(qos: .userInitiated))
-            let deadline = Date().addingTimeInterval(2)
-            while !ready && Date() < deadline { usleep(30_000) }
-            if ready {
-                self.listener = listener
-                return candidate
-            }
-            listener.cancel()
-        }
-        return nil
-    }
-
     private static func makeManifest(host: String, port: UInt16, bundleId: String, version: String, title: String) -> Data {
         let dict: [String: Any] = [
             "items": [[
                 "assets": [["kind": "software-package",
-                            "url": "https://\(host):\(port)/app.ipa"]],
+                            "url": "http://\(host):\(port)/app.ipa"]],
                 "metadata": ["bundle-identifier": bundleId,
                              "bundle-version": version,
                              "kind": "software",
@@ -2015,131 +2219,6 @@ final class LocalInstallServer {
             ]]
         ]
         return (try? PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)) ?? Data()
-    }
-
-    private func handle(_ conn: NWConnection) {
-        conn.start(queue: DispatchQueue.global(qos: .userInitiated))
-        readRequest(conn, buffer: Data())
-    }
-
-    /// 一次 receive 不保证拿到完整请求头，这里累积到 \r\n\r\n
-    private func readRequest(_ conn: NWConnection, buffer: Data) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, isDone, _ in
-            guard let self else { conn.cancel(); return }
-            var buf = buffer
-            if let data { buf.append(data) }
-            let text = String(data: buf, encoding: .utf8) ?? ""
-            if !text.contains("\r\n\r\n") && !isDone && buf.count < 65536 {
-                self.readRequest(conn, buffer: buf)
-                return
-            }
-            self.route(conn, request: text)
-        }
-    }
-
-    private func route(_ conn: NWConnection, request: String) {
-        let lines = request.components(separatedBy: "\r\n")
-        guard let first = lines.first else { conn.cancel(); return }
-        let parts = first.split(separator: " ")
-        let method = parts.count > 0 ? String(parts[0]).uppercased() : "GET"
-        let path = parts.count > 1 ? String(parts[1]) : "/"
-        var rangeStart = 0
-        var rangeEnd: Int?
-        for line in lines where line.lowercased().hasPrefix("range:") {
-            let v = line.split(separator: "=", maxSplits: 1).last.map(String.init) ?? ""
-            let pieces = v.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
-            rangeStart = Int(pieces.first ?? "") ?? 0
-            if pieces.count > 1 { rangeEnd = Int(pieces[1]) }
-        }
-
-        var requestHost = "127.0.0.1"
-        for line in lines where line.lowercased().hasPrefix("host:") {
-            let v = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-            if !v.isEmpty { requestHost = v.split(separator: ":").first.map(String.init) ?? v }
-        }
-        InstallLog.shared.add("收到请求 \(method) \(path) host=\(requestHost)")
-
-        if path.contains("app.plist") {
-            // manifest 里的 ipa 地址跟随本次请求的 Host：回环请求回环地址，局域网请求局域网地址
-            let host = requestHost
-            let body = Self.makeManifest(host: host, port: port, bundleId: bundleId, version: version, title: title)
-            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/xml; charset=utf-8\r\nContent-Length: \(body.count)\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
-            conn.send(content: Data(head.utf8), completion: .contentProcessed { _ in
-                if method == "HEAD" { conn.cancel(); return }
-                conn.send(content: body, completion: .contentProcessed { _ in conn.cancel() })
-            })
-        } else if path.contains("app.ipa"), let url = ipaURL {
-            sendFile(conn, url: url, start: rangeStart, end: rangeEnd, headOnly: method == "HEAD")
-        } else {
-            let body = Data("not found".utf8)
-            let head = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
-            conn.send(content: Data(head.utf8), completion: .contentProcessed { _ in
-                conn.send(content: body, completion: .contentProcessed { _ in conn.cancel() })
-            })
-        }
-    }
-
-    private func sendFile(_ conn: NWConnection, url: URL, start: Int, end: Int?, headOnly: Bool) {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let total = (attrs[.size] as? NSNumber)?.intValue, total > 0 else { conn.cancel(); return }
-        let from = max(0, min(start, total - 1))
-        let to = max(from, min(end ?? (total - 1), total - 1))
-        let length = to - from + 1
-        let partial = start > 0 || end != nil
-        InstallLog.shared.add("开始发送 IPA：\(length)/\(total) 字节，range=\(partial ? "有" : "无")")
-
-        var head = "HTTP/1.1 \(partial ? "206 Partial Content" : "200 OK")\r\n"
-        head += "Content-Type: application/octet-stream\r\n"
-        head += "Content-Length: \(length)\r\n"
-        head += "Accept-Ranges: bytes\r\n"
-        if partial { head += "Content-Range: bytes \(from)-\(to)/\(total)\r\n" }
-        head += "Connection: close\r\n\r\n"
-
-        conn.send(content: Data(head.utf8), completion: .contentProcessed { [weak self] _ in
-            guard let self, !headOnly else { conn.cancel(); return }
-            self.pump(conn, url: url, offset: from, remaining: length)
-        })
-    }
-
-    private func pump(_ conn: NWConnection, url: URL, offset: Int, remaining: Int) {
-        guard remaining > 0, let fh = try? FileHandle(forReadingFrom: url) else {
-            conn.send(content: Data(), contentContext: .finalMessage, isComplete: true,
-                      completion: .contentProcessed { _ in conn.cancel() })
-            return
-        }
-        do {
-            try fh.seek(toOffset: UInt64(offset))
-            var left = remaining
-            var pumpNext: (() -> Void)!
-            pumpNext = { [weak self] in
-                guard left > 0 else {
-                    try? fh.close()
-                    conn.send(content: Data(), contentContext: .finalMessage, isComplete: true,
-                              completion: .contentProcessed { _ in conn.cancel() })
-                    return
-                }
-                let want = min(left, 512 * 1024)
-                let chunk = (try? fh.read(upToCount: want)) ?? nil
-                if let chunk, !chunk.isEmpty {
-                    left -= chunk.count
-                    conn.send(content: chunk, completion: .contentProcessed { err in
-                        if err != nil {
-                            try? fh.close()
-                            conn.cancel()
-                        } else {
-                            pumpNext()
-                        }
-                    })
-                } else {
-                    try? fh.close()
-                    conn.cancel()
-                }
-            }
-            pumpNext()
-        } catch {
-            try? fh.close()
-            conn.cancel()
-        }
     }
 }
 // MARK: - 本机直接安装（系统安装服务，失败再退回本地 HTTP）
@@ -2191,14 +2270,6 @@ final class DeviceInstaller {
         InstallLog.shared.markAttempt()
         InstallLog.shared.add("开始安装：\(ipa.lastPathComponent)")
 
-        // 0) 系统安装器只认 HTTPS + 受信任证书，本机这套证书没被信任前，做什么都装不上
-        if !LocalInstallCerts.systemTrusted() {
-            InstallLog.shared.add("系统还没信任本机安装证书，先引导装证书")
-            pending = (ipa, bundleId, version, title, completion)
-            finish(.needCA)
-            return
-        }
-
         // 1) 先走系统安装服务（轻松签就是这条）：把 IPA 直接交给 installd，不开端口、不经过任何服务器。
         //    接口不存在或没有权限时不会抛异常（ObjC 层已用 @try 包住），失败再退回本地 OTA。
         DispatchQueue.global(qos: .userInitiated).async {
@@ -2217,12 +2288,15 @@ final class DeviceInstaller {
             }
             let sysReason = (sysErr as String?) ?? "未知"
 
-            // 2) 退回本机临时 HTTP 服务（回环优先，局域网地址兜底）
+            // 2) 退回本机临时 HTTP 服务（回环 + itms-services，轻松签就是这条）
+            //    manifest 里的 Bundle ID / 版本必须和 ipa 里的一致，否则下载完装不上
+            let meta = Self.appMeta(appPath)
+            InstallLog.shared.add("应用信息：\(meta.bundleId ?? "?") \(meta.version ?? "?") \(meta.name ?? "?")")
             DispatchQueue.main.async {
                 let links = LocalInstallServer.shared.installLinks(ipa: ipa,
-                                                                  bundleId: bundleId,
-                                                                  version: version,
-                                                                  title: title)
+                                                                  bundleId: meta.bundleId ?? bundleId,
+                                                                  version: meta.version ?? version,
+                                                                  title: meta.name ?? title)
                 var urls: [String] = []
                 if let local = links.local { urls.append(local.absoluteString) }
                 if let lan = links.lan { urls.append(lan.absoluteString) }
@@ -2236,6 +2310,20 @@ final class DeviceInstaller {
                 }
             }
         }
+    }
+
+    /// 从解压出来的 .app 读真实 Bundle ID / 版本 / 名称，manifest 元数据必须和包内一致
+    private static func appMeta(_ appPath: String?) -> (bundleId: String?, version: String?, name: String?) {
+        guard let appPath else { return (nil, nil, nil) }
+        let plist = (appPath as NSString).appendingPathComponent("Info.plist")
+        guard let d = FileManager.default.contents(atPath: plist),
+              let dict = (try? PropertyListSerialization.propertyList(from: d, options: [], format: nil)) as? [String: Any] else {
+            return (nil, nil, nil)
+        }
+        let bid = dict["CFBundleIdentifier"] as? String
+        let ver = (dict["CFBundleShortVersionString"] as? String) ?? (dict["CFBundleVersion"] as? String)
+        let name = (dict["CFBundleDisplayName"] as? String) ?? (dict["CFBundleName"] as? String)
+        return (bid, ver, name)
     }
 
     /// 把签好的 ipa 解压到临时目录，取出 Payload/xxx.app —— 系统安装服务也能直接吃 .app 目录
