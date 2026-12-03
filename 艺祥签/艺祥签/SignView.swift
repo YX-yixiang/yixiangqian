@@ -346,18 +346,17 @@ struct SignView: View {
             ver = info.version
             title = info.name
         }
-        guard let link = LocalInstallServer.shared.installLink(ipa: url,
-                                                              bundleId: bid.isEmpty ? "com.yxqsign.signed" : bid,
-                                                              version: ver,
-                                                              title: title) else {
-            state.showToast(.init(text: "本机安装服务启动失败", isError: true))
-            return
-        }
-        LocalInstallServer.shared.selfCheck { ok in
-            if ok {
-                InstallHelper.install(link.absoluteString, fallback: nil)
-            } else {
-                state.showToast(.init(text: "本机安装服务没起来（127.0.0.1 无响应），已弹出分享，可先用其他工具装", isError: true))
+        DeviceInstaller.shared.install(ipa: url,
+                                       bundleId: bid.isEmpty ? "com.yxqsign.signed" : bid,
+                                       version: ver,
+                                       title: title) { outcome in
+            switch outcome {
+            case .started:
+                state.showToast(.init(text: "已交给系统安装，回桌面看进度即可", isError: false))
+            case .ota(let link):
+                InstallHelper.install(link, fallback: nil)
+            case .failed(let reason):
+                state.showToast(.init(text: "安装没起来（\(reason)），已弹出分享，可先导出 IPA", isError: true))
                 shareFile(url)
             }
         }
@@ -1470,19 +1469,18 @@ struct SignOptionsSheet: View {
     }
 
     private func install(_ r: LocalSignResult) {
-        guard let link = LocalInstallServer.shared.installLink(ipa: r.ipa,
-                                                              bundleId: r.bundleId,
-                                                              version: r.version,
-                                                              title: r.name) else {
-            state.showToast(.init(text: "本机安装服务启动失败", isError: true))
-            return
-        }
-        LocalInstallServer.shared.selfCheck { ok in
-            guard ok else {
-                state.showToast(.init(text: "本机安装服务没起来（127.0.0.1 无响应），请再点一次安装；仍失败就在「文件 → 已签名的 IPA」里分享安装", isError: true))
-                return
+        DeviceInstaller.shared.install(ipa: r.ipa,
+                                       bundleId: r.bundleId,
+                                       version: r.version,
+                                       title: r.name) { outcome in
+            switch outcome {
+            case .started:
+                state.showToast(.init(text: "已交给系统安装，回桌面看进度即可", isError: false))
+            case .ota(let link):
+                InstallHelper.install(link, fallback: nil)
+            case .failed(let reason):
+                state.showToast(.init(text: "安装没起来（\(reason)），可到「文件 → 已签名的 IPA」分享安装", isError: true))
             }
-            InstallHelper.install(link.absoluteString, fallback: nil)
         }
     }
 

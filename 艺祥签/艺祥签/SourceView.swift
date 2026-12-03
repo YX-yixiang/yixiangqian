@@ -544,12 +544,14 @@ struct SourceView: View {
             errorText = "地址格式不正确"
             return
         }
-        // 软件源用 UDID 判断本机是否已解锁：带上本机 UDID 再拉源
+        // 软件源靠 UDID 判断本机是否已解锁：带上本机 UDID 再拉源。
+        // 注意参数名必须同时有小写 udid（多数源读 $_GET['udid']，只传大写会被当成没登录）
         var finalURL = url
         let udid = state.currentUdid.trimmingCharacters(in: .whitespacesAndNewlines)
         if !udid.isEmpty, var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
             var q = comps.queryItems ?? []
-            q.removeAll { $0.name.uppercased() == "UDID" }
+            q.removeAll { ["UDID", "udid"].contains($0.name) }
+            q.append(URLQueryItem(name: "udid", value: udid))
             q.append(URLQueryItem(name: "UDID", value: udid))
             comps.queryItems = q
             if let u = comps.url { finalURL = u }
@@ -1369,6 +1371,22 @@ enum RepoUnlockService {
         addOrigin(repoURL)
         addOrigin(unlockPage)
 
+        var lastMessage = ""
+
+        // ① 轻松签系软件源的标准做法：GET 源地址?code=xxx&udid=xxx
+        //    大多数第三方源（含 wx.xy88.shop 这类）只认这一种，POST 一律返回锁住的源
+        var pages: [String] = []
+        for s in [unlockPage, repoURL] where s.hasPrefix("http://") || s.hasPrefix("https://") {
+            if !pages.contains(s) { pages.append(s) }
+        }
+        for page in pages.prefix(2) {
+            guard let u = withQuery(page, ["code": code, "udid": udid]),
+                  let r = await send(u, code: code, udid: udid, form: false, method: "GET"),
+                  r.known else { continue }
+            if r.ok { return Result(ok: true, message: r.message.isEmpty ? "解锁成功，正在刷新软件源" : r.message) }
+            if !r.message.isEmpty { return Result(ok: false, message: r.message) }
+        }
+
         var endpoints: [String] = []
         if unlockPage.hasPrefix("http://") || unlockPage.hasPrefix("https://") {
             endpoints.append(unlockPage)
@@ -1380,7 +1398,6 @@ enum RepoUnlockService {
             }
         }
 
-        var lastMessage = ""
         for e in endpoints.prefix(10) {
             for form in [false, true] {
                 guard let r = await send(e, code: code, udid: udid, form: form) else { continue }
@@ -1397,6 +1414,18 @@ enum RepoUnlockService {
         return Result(ok: false, message: msg, triedAll: lastMessage.isEmpty)
     }
 
+    /// 在地址后面追加查询参数（保留原有参数）
+    private static func withQuery(_ base: String, _ items: [String: String]) -> String? {
+        guard var comps = URLComponents(string: base) else { return nil }
+        var q = comps.queryItems ?? []
+        for (k, v) in items {
+            q.removeAll { $0.name == k }
+            q.append(URLQueryItem(name: k, value: v))
+        }
+        comps.queryItems = q
+        return comps.url?.absoluteString
+    }
+
     /// 兜底：本站后台发的码（当前源也是本站时）
     static func localFallback(code: String, udid: String) async -> Result? {
         do {
@@ -1410,24 +1439,45 @@ enum RepoUnlockService {
         }
     }
 
-    private static func send(_ urlString: String, code: String, udid: String, form: Bool) async -> (ok: Bool, message: String, known: Bool)? {
+    private static func send(_ urlString: String, code: String, udid: String, form: Bool, method: String = "POST") async -> (ok: Bool, message: String, known: Bool)? {
         guard let url = URL(string: urlString) else { return nil }
         var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 8
+        req.httpMethod = method
+        req.timeoutInterval = 10
         req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
-        if form {
-            req.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
-            req.httpBody = "code=\(esc(code))&udid=\(esc(udid))".data(using: .utf8)
-        } else {
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try? JSONSerialization.data(withJSONObject: ["code": code, "udid": udid])
+        if method == "POST" {
+            if form {
+                req.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+                req.httpBody = "code=\(esc(code))&udid=\(esc(udid))".data(using: .utf8)
+            } else {
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = try? JSONSerialization.data(withJSONObject: ["code": code, "udid": udid])
+            }
         }
         guard let result = try? await URLSession.shared.data(for: req) else { return nil }
         let data = result.0
         let resp = result.1
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            // 源的「锁住的整份文档」：apps 里有 downloadURL 才算真的解锁了
+            if let apps = obj["apps"] as? [[String: Any]] {
+                let unlocked = apps.contains { a in
+                    if let d = a["downloadURL"] as? String, !d.isEmpty { return true }
+                    if let l = a["lock"] as? String, l == "0" { return true }
+                    if let l = a["lock"] as? Int, l == 0 { return true }
+                    return false
+                }
+                if unlocked { return (true, "解锁成功，正在刷新软件源", true) }
+                return (false, "源站还没有把这台设备放行：确认解锁码是本源发的、且已绑定当前 UDID，再点一次刷新", true)
+            }
+            // 小 JSON 回执：{code:0,msg:"解锁码不存在"} 这种，按中文提示判成败
+            if let m = ((obj["msg"] as? String) ?? (obj["message"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !m.isEmpty, m.count <= 60 {
+                let failWords = ["不存在", "无效", "错误", "过期", "已使用", "未授权", "失败", "不匹配"]
+                let okWords = ["成功", "已解锁", "已授权", "有效期"]
+                if failWords.contains(where: m.contains) { return (false, m, true) }
+                if okWords.contains(where: m.contains) { return (true, m, true) }
+            }
             var ok = false
             var known = false
             var msg = ""

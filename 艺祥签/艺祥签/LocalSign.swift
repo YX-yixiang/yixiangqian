@@ -9,6 +9,7 @@ import Foundation
 import SwiftUI
 import Compression
 import Network
+import ObjectiveC
 import Security
 import UniformTypeIdentifiers
 import UIKit
@@ -1444,7 +1445,12 @@ final class LocalInstallServer {
         port = p
         manifest = Self.makeManifest(port: p, bundleId: bundleId, version: version, title: title)
         keepAlive()
-        return URL(string: "itms-services://?action=download-manifest&url=http://127.0.0.1:\(p)/app.plist")
+        // manifest 地址必须整体百分号编码，否则系统安装器解析 query 时会把端口吃掉，变成连 80 端口，报「无法连接 127.0.0.1」
+        let manifestURL = "http://127.0.0.1:\(p)/app.plist"
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        let encoded = manifestURL.addingPercentEncoding(withAllowedCharacters: allowed) ?? manifestURL
+        return URL(string: "itms-services://?action=download-manifest&url=\(encoded)")
     }
 
     /// 拉起系统安装前自测一次：本机端口必须真的能返回 manifest
@@ -1647,6 +1653,95 @@ final class LocalInstallServer {
         }
     }
 }
+// MARK: - 本机直接安装（系统安装服务，失败再退回本地 HTTP）
+
+/// 别的签名工具「点一下直接装」走的是系统安装服务：把签好的 IPA 交给 installd，
+/// 由系统自己装，不开 127.0.0.1 临时服务，也不经过任何服务器。
+/// 这里先走这条路；系统不让用（不同机型 / 证书策略不同）再退回本地 HTTP + itms-services。
+final class DeviceInstaller {
+    static let shared = DeviceInstaller()
+
+    enum Outcome {
+        /// 已交给系统，安装进度由系统弹窗显示
+        case started
+        /// 需要打开这个 itms-services 链接来装
+        case ota(String)
+        /// 两条路都不通，附带原因
+        case failed(String)
+    }
+
+    private var bgTask: UIBackgroundTaskIdentifier = .invalid
+
+    func install(ipa: URL,
+                 bundleId: String,
+                 version: String,
+                 title: String,
+                 completion: @escaping (Outcome) -> Void) {
+        let finish: (Outcome) -> Void = { o in DispatchQueue.main.async { completion(o) } }
+        DispatchQueue.main.async { self.keepAlive() }
+
+        if let reason = installWithSystem(ipa) {
+            NSLog("[YXQ] 系统安装不可用：%@，改走本地 HTTP", reason)
+            guard let link = LocalInstallServer.shared.installLink(ipa: ipa,
+                                                                  bundleId: bundleId,
+                                                                  version: version,
+                                                                  title: title) else {
+                finish(.failed(reason))
+                return
+            }
+            LocalInstallServer.shared.selfCheck { ok in
+                if ok { finish(.ota(link.absoluteString)) }
+                else { finish(.failed(reason)) }
+            }
+            return
+        }
+        finish(.started)
+    }
+
+    /// 调用 LSApplicationWorkspace 的安装接口，返回 nil 表示已经交给系统
+    private func installWithSystem(_ ipa: URL) -> String? {
+        guard let cls: AnyClass = NSClassFromString("LSApplicationWorkspace") else {
+            return "系统没有安装服务接口"
+        }
+        let wsSel = NSSelectorFromString("defaultWorkspace")
+        guard (cls as AnyObject).responds(to: wsSel),
+              let wsBox = (cls as AnyObject).perform(wsSel) else {
+            return "系统没有安装服务接口"
+        }
+        let ws: AnyObject = wsBox.takeUnretainedValue()
+
+        let sel = NSSelectorFromString("installApplication:withOptions:error:")
+        guard let method = class_getInstanceMethod(object_getClass(ws), sel) else {
+            return "系统没有安装服务接口"
+        }
+        typealias InstallFn = @convention(c) (AnyObject, Selector, NSURL, NSDictionary?, UnsafeMutablePointer<NSError?>?) -> Bool
+        let fn = unsafeBitCast(method_getImplementation(method), to: InstallFn.self)
+
+        let attempts: [NSDictionary?] = [["PackageType": "Developer"] as NSDictionary, nil]
+        var lastError = "系统拒绝安装"
+        for opt in attempts {
+            var err: NSError?
+            if fn(ws, sel, ipa as NSURL, opt, &err) { return nil }
+            if let e = err, !e.localizedDescription.isEmpty { lastError = e.localizedDescription }
+        }
+        return lastError
+    }
+
+    /// 安装期间别让 App 被挂起（退回本地服务时尤其需要）
+    private func keepAlive() {
+        guard bgTask == .invalid else { return }
+        bgTask = UIApplication.shared.beginBackgroundTask(withName: "yxq.install") { [weak self] in
+            self?.endKeepAlive()
+        }
+    }
+
+    private func endKeepAlive() {
+        guard bgTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(bgTask)
+        bgTask = .invalid
+    }
+}
+
 // MARK: - 获取本机 UDID（本地临时描述文件 + 回传）
 
 final class UdidFetcher: ObservableObject {
