@@ -64,6 +64,7 @@ struct SourceView: View {
                             searchBar
                         }
                         sourceCard
+                        noticeCard
                         sourceHint
                         categoryBar
                         content
@@ -235,6 +236,56 @@ struct SourceView: View {
             }
             .buttonStyle(.plain)
         }
+    }
+
+    /// 源站公告（message）：轻松签系的源把解锁期限、授权 UDID、总资源数都写在这里
+    @ViewBuilder
+    private var noticeCard: some View {
+        let text = noticeText
+        if !text.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "megaphone.fill")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(Brand.accent)
+                    Text("源站公告")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(Brand.textPrimary)
+                    Spacer(minLength: 0)
+                }
+                Text(text)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(Brand.textSecond)
+                    .lineSpacing(3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(14)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Brand.card)
+                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Brand.stroke, lineWidth: 1))
+            )
+        }
+    }
+
+    private var noticeText: String {
+        guard let raw = repo?.message, !raw.isEmpty else { return "" }
+        let lines = raw.split(whereSeparator: { $0 == "\n" || $0 == "\r" })
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { line in
+                !line.isEmpty && !line.allSatisfy { $0 == "~" || $0 == "～" || $0 == "-" }
+            }
+        return lines.joined(separator: "\n")
+    }
+
+    /// 从源站公告里取「解锁码到期时间」
+    private var unlockedExpire: String {
+        guard let raw = repo?.message else { return "" }
+        guard let r = raw.range(of: "解锁码到期时间") else { return "" }
+        let tail = raw[r.upperBound...]
+        guard let m = tail.range(of: #"\d{4}-\d{1,2}-\d{1,2}( \d{1,2}:\d{2}(:\d{2})?)?"#, options: .regularExpression) else { return "" }
+        return String(tail[m])
     }
 
     private func infoLine(_ label: String, _ value: String) -> some View {
@@ -481,7 +532,11 @@ struct SourceView: View {
 
     private var expireText: String {
         // 软件源的「到期时间」只表示本机 UDID 在源站的解锁有效期，不能拿账号试用期冒充
+        // 轻松签系源把解锁期限写在公告的「解锁码到期时间」里，优先用它
+        let unlocked = unlockedExpire
+        if !unlocked.isEmpty { return unlocked }
         if let e = repo?.expireAt, !e.isEmpty { return e }
+        if let m = repo?.message, m.contains("未解锁") { return "未解锁" }
         return "未登记"
     }
 
@@ -686,8 +741,8 @@ struct SourceListView: View {
                         .font(.system(size: 12.5))
                         .foregroundColor(Brand.textSecond)
                         .lineLimit(1)
-                    Text(s.url)
-                        .font(.system(size: 11.5, design: .monospaced))
+                    Text(s.isBuiltin ? "官方内置源 · 免配置" : s.url)
+                        .font(.system(size: 11.5, design: s.isBuiltin ? .default : .monospaced))
                         .foregroundColor(Brand.textMuted)
                         .lineLimit(1)
                 }

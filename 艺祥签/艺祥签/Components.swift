@@ -163,22 +163,79 @@ struct GhostButton: View {
     }
 }
 
+// MARK: - App 图标缓存
+
+/// 远程图标统一走这里：先内存、再本地磁盘缓存，只有第一次才真正下载。
+/// 列表滚动、断网重进都不会再出现「图标一直转圈 / 加载不出来」。
+final class IconCache {
+    static let shared = IconCache()
+
+    private let mem = NSCache<NSString, UIImage>()
+    private let dir: URL = {
+        let d = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Icons", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }()
+
+    private func key(_ url: String) -> String {
+        var h: UInt64 = 1469598103934665603
+        for b in url.utf8 {
+            h = (h ^ UInt64(b)) &* 1099511628211
+        }
+        return String(h, radix: 16)
+    }
+
+    func cached(_ url: String) -> UIImage? {
+        if let m = mem.object(forKey: url as NSString) { return m }
+        let p = dir.appendingPathComponent(key(url) + ".img")
+        guard let d = try? Data(contentsOf: p), let img = UIImage(data: d) else { return nil }
+        mem.setObject(img, forKey: url as NSString)
+        return img
+    }
+
+    @discardableResult
+    func store(_ url: String, _ data: Data) -> UIImage? {
+        guard let img = UIImage(data: data) else { return nil }
+        mem.setObject(img, forKey: url as NSString)
+        try? data.write(to: dir.appendingPathComponent(key(url) + ".img"))
+        return img
+    }
+
+    /// 本地已有就直接返回，没有才下载；下载成功落盘，下次秒开
+    func fetch(_ url: String) async -> UIImage? {
+        if let c = cached(url) { return c }
+        guard let u = URL(string: url), ["http", "https"].contains(u.scheme?.lowercased() ?? "") else { return nil }
+        var req = URLRequest(url: u)
+        req.timeoutInterval = 15
+        req.setValue("image/*", forHTTPHeaderField: "Accept")
+        guard let (data, _) = try? await URLSession.shared.data(for: req) else { return nil }
+        return store(url, data)
+    }
+
+    /// 把一张图落成本地 PNG，供「未签名队列」直接读文件
+    func saveLocalPNG(_ image: UIImage, name: String = UUID().uuidString) -> String? {
+        guard let data = image.pngData() else { return nil }
+        let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Pending/icons", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        let dst = d.appendingPathComponent("\(name).png")
+        guard (try? data.write(to: dst)) != nil else { return nil }
+        return dst.path
+    }
+}
+
 // MARK: - App 图标
 
 struct AppIconBadge: View {
     let urlString: String?
     var size: CGFloat = 54
+    @State private var image: UIImage?
 
     var body: some View {
         Group {
-            if let urlString, let url = URL(string: urlString) {
-                AsyncImage(url: url) { phase in
-                    if let image = phase.image {
-                        image.resizable().scaledToFill()
-                    } else {
-                        placeholder
-                    }
-                }
+            if let image {
+                Image(uiImage: image).resizable().scaledToFill()
             } else {
                 placeholder
             }
@@ -189,6 +246,14 @@ struct AppIconBadge: View {
             RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
                 .stroke(Brand.stroke, lineWidth: 1)
         )
+        .task(id: urlString) {
+            guard let urlString, !urlString.isEmpty else { return }
+            if let hit = IconCache.shared.cached(urlString) {
+                image = hit
+                return
+            }
+            image = await IconCache.shared.fetch(urlString)
+        }
     }
 
     private var placeholder: some View {

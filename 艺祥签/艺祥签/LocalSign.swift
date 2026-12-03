@@ -1027,6 +1027,33 @@ final class LocalSigner {
             }
         }
 
+        // Info.plist 里没写图标名（或图标名对不上文件）时，直接在包里挑一张最大的方图当图标，
+        // 轻松签也是这么兜底的：绝不因为一张图标把整个列表留白
+        if iconPath == nil {
+            let contents = (try? fm.contentsOfDirectory(at: app, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles])) ?? []
+            let pngs = contents.filter {
+                $0.pathExtension.lowercased() == "png"
+                    && !$0.lastPathComponent.lowercased().contains("launch")
+            }
+            var best: (URL, Int)?
+            for p in pngs {
+                guard let img = UIImage(contentsOfFile: p.path) else { continue }
+                let w = Int(img.size.width), h = Int(img.size.height)
+                guard w >= 60, h >= 60, abs(w - h) <= max(4, min(w, h) / 5) else { continue }
+                let px = w * h
+                if best == nil || px > best!.1 { best = (p, px) }
+            }
+            if let best {
+                let dir = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                    .appendingPathComponent("Pending/icons", isDirectory: true)
+                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                let dst = dir.appendingPathComponent("\(UUID().uuidString).png")
+                if (try? fm.copyItem(at: best.0, to: dst)) != nil {
+                    iconPath = dst.path
+                }
+            }
+        }
+
         return (name, bid, ver, exe, minOS, iconPath)
     }
 
@@ -1700,54 +1727,20 @@ final class DeviceInstaller {
         let finish: (Outcome) -> Void = { o in DispatchQueue.main.async { completion(o) } }
         DispatchQueue.main.async { self.keepAlive() }
 
-        if let reason = installWithSystem(ipa) {
-            NSLog("[YXQ] 系统安装不可用：%@，改走本地 HTTP", reason)
-            guard let link = LocalInstallServer.shared.installLink(ipa: ipa,
-                                                                  bundleId: bundleId,
-                                                                  version: version,
-                                                                  title: title) else {
-                finish(.failed(reason))
-                return
-            }
-            LocalInstallServer.shared.selfCheck { ok in
-                if ok { finish(.ota(link.absoluteString)) }
-                else { finish(.failed(reason)) }
-            }
+        guard let link = LocalInstallServer.shared.installLink(ipa: ipa,
+                                                              bundleId: bundleId,
+                                                              version: version,
+                                                              title: title) else {
+            finish(.failed("本机安装服务启动失败"))
             return
         }
-        finish(.started)
+        LocalInstallServer.shared.selfCheck { ok in
+            if ok { finish(.ota(link.absoluteString)) }
+            else { finish(.failed("本机安装服务没有响应")) }
+        }
     }
 
-    /// 调用 LSApplicationWorkspace 的安装接口，返回 nil 表示已经交给系统
-    private func installWithSystem(_ ipa: URL) -> String? {
-        guard let cls: AnyClass = NSClassFromString("LSApplicationWorkspace") else {
-            return "系统没有安装服务接口"
-        }
-        let wsSel = NSSelectorFromString("defaultWorkspace")
-        guard (cls as AnyObject).responds(to: wsSel),
-              let wsBox = (cls as AnyObject).perform(wsSel) else {
-            return "系统没有安装服务接口"
-        }
-        let ws: AnyObject = wsBox.takeUnretainedValue()
-
-        let sel = NSSelectorFromString("installApplication:withOptions:error:")
-        guard let method = class_getInstanceMethod(object_getClass(ws), sel) else {
-            return "系统没有安装服务接口"
-        }
-        typealias InstallFn = @convention(c) (AnyObject, Selector, NSURL, NSDictionary?, UnsafeMutablePointer<NSError?>?) -> Bool
-        let fn = unsafeBitCast(method_getImplementation(method), to: InstallFn.self)
-
-        let attempts: [NSDictionary?] = [["PackageType": "Developer"] as NSDictionary, nil]
-        var lastError = "系统拒绝安装"
-        for opt in attempts {
-            var err: NSError?
-            if fn(ws, sel, ipa as NSURL, opt, &err) { return nil }
-            if let e = err, !e.localizedDescription.isEmpty { lastError = e.localizedDescription }
-        }
-        return lastError
-    }
-
-    /// 安装期间别让 App 被挂起（退回本地服务时尤其需要）
+    /// 安装期间别让 App 被挂起（本地服务要一直活着给系统下载）
     private func keepAlive() {
         guard bgTask == .invalid else { return }
         bgTask = UIApplication.shared.beginBackgroundTask(withName: "yxq.install") { [weak self] in
