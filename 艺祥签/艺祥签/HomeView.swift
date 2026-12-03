@@ -343,6 +343,7 @@ struct ToolSheet: View {
     @ObservedObject private var localCerts = LocalCertStore.shared
     @State private var deviceLookup: DeviceLookupPayload?
     @State private var expandedCerts: Set<String> = []
+    @State private var showCertInspect = false
 
     var body: some View {
         AppNavigation {
@@ -365,6 +366,7 @@ struct ToolSheet: View {
                 await loadDeviceLookup()
             }
         }
+        .sheet(isPresented: $showCertInspect) { CertInspectSheet() }
     }
 
     private var effectiveUdid: String {
@@ -510,6 +512,32 @@ struct ToolSheet: View {
             }
 
         case .cert:
+            Button {
+                showCertInspect = true
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "doc.badge.plus")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 36, height: 36)
+                        .background(Circle().fill(Brand.gradient))
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("上传证书检测")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(Brand.textPrimary)
+                        Text("选 p12 + 描述文件，读出地区、团队、App ID、有效期、设备与权限")
+                            .font(.system(size: 11))
+                            .foregroundColor(Brand.textMuted)
+                            .multilineTextAlignment(.leading)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(Brand.textMuted)
+                }
+                .brandCard(padding: 14)
+            }
+
             if localCerts.items.isEmpty {
                 VStack(spacing: 10) {
                     EmptyStateView(icon: "checkmark.seal", title: "本机还没有证书",
@@ -3526,6 +3554,283 @@ struct ShopOrdersView: View {
                     state.showToast(.init(text: error.localizedDescription, isError: true))
                 }
             }
+        }
+    }
+}
+
+
+// MARK: - 上传证书检测
+
+private struct CertInspectSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var p12URL: URL?
+    @State private var provURL: URL?
+    @State private var p12Name = ""
+    @State private var provName = ""
+    @State private var password = ""
+    @State private var busy = false
+    @State private var errorText: String?
+    @State private var result: LocalCertStore.CertInspection?
+    @State private var showDevices = false
+    @State private var showEnts = false
+
+    private var p12Type: UTType { UTType(filenameExtension: "p12") ?? .data }
+    private var provType: UTType { UTType(filenameExtension: "mobileprovision") ?? .data }
+
+    var body: some View {
+        AppNavigation {
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 14) {
+                    if let r = result {
+                        resultCard(r)
+                    } else {
+                        formCard
+                    }
+                }
+                .padding(18)
+            }
+            .background(Brand.bgGradient.ignoresSafeArea())
+            .navigationTitle("证书检测")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { dismiss() }.foregroundColor(Brand.cyan)
+                }
+            }
+        }
+    }
+
+    // MARK: 表单
+
+    private var formCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("上传 p12 和描述文件，直接读出证书与描述文件的参数。文件只在本地解析，不上传、不保存。")
+                .font(.system(size: 12))
+                .foregroundColor(Brand.textSecond)
+                .lineSpacing(3)
+
+            fileRow(icon: "key.fill", color: Brand.orange, title: "P12 证书（必选）",
+                    value: p12Name.isEmpty ? "未选择" : p12Name, picked: p12URL != nil) {
+                FilePickerCoordinator.present([p12Type]) { url in
+                    if let url {
+                        p12URL = url
+                        p12Name = url.lastPathComponent
+                        errorText = nil
+                    }
+                }
+            }
+
+            fileRow(icon: "doc.text.fill", color: Brand.cyan, title: "描述文件（可选）",
+                    value: provName.isEmpty ? "未选择" : provName, picked: provURL != nil) {
+                FilePickerCoordinator.present([provType]) { url in
+                    if let url {
+                        provURL = url
+                        provName = url.lastPathComponent
+                        errorText = nil
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("p12 密码")
+                    .font(.system(size: 12.5))
+                    .foregroundColor(Brand.textSecond)
+                SecureField("证书导出时设置的密码", text: $password)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+                    .font(.system(size: 14))
+                    .padding(12)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Brand.cardLight)
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Brand.stroke, lineWidth: 1))
+                    )
+            }
+
+            if let errorText {
+                Text(errorText)
+                    .font(.system(size: 12))
+                    .foregroundColor(Brand.red)
+            }
+
+            PrimaryButton(title: busy ? "检测中…" : "开始检测",
+                          systemImage: "magnifyingglass",
+                          enabled: p12URL != nil && !busy,
+                          loading: busy) {
+                start()
+            }
+        }
+        .brandCard(padding: 16)
+    }
+
+    // MARK: 结果
+
+    private func resultCard(_ r: LocalCertStore.CertInspection) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("检测结果")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(Brand.textPrimary)
+                Spacer()
+                TagView(text: r.certValid ? "有效" : "已过期", color: r.certValid ? Brand.green : Brand.red)
+            }
+
+            row("地区", r.country.isEmpty ? "—" : r.country)
+            row("Apple ID", r.teamId.isEmpty ? "—" : r.teamId, mono: true)
+            row("证书创建", r.certCreated.isEmpty ? "—" : r.certCreated, mono: true)
+            row("证书过期", r.certExpire.isEmpty ? "—" : r.certExpire, mono: true)
+            row("证书状态", r.certValid ? "有效" : "已过期", color: r.certValid ? Brand.green : Brand.red)
+            row("描述文件", r.profileName.isEmpty ? "未提供" : r.profileName)
+            row("UUID", r.profileUuid.isEmpty ? "—" : r.profileUuid, mono: true)
+            row("团队", teamText(r))
+            row("App ID", r.appId.isEmpty ? "—" : r.appId, mono: true)
+            row("创建时间", r.profileCreated.isEmpty ? "—" : r.profileCreated, mono: true)
+            row("过期时间", r.profileExpire.isEmpty ? "—" : r.profileExpire, mono: true)
+
+            Button {
+                showDevices.toggle()
+            } label: {
+                rowInner("设备数", r.allDevices ? "不限设备" : "\(r.devices.count)",
+                         chevron: !r.devices.isEmpty)
+            }
+
+            if showDevices, !r.devices.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(r.devices, id: \.self) { d in
+                        Text(d)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundColor(Brand.textSecond)
+                            .textSelection(.enabled)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Brand.background2))
+            }
+
+            Button {
+                showEnts.toggle()
+            } label: {
+                rowInner("权限数", "\(r.entitlements.count)", chevron: !r.entitlements.isEmpty)
+            }
+
+            if showEnts, !r.entitlements.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(r.entitlements, id: \.self) { line in
+                        HStack(alignment: .top, spacing: 6) {
+                            Circle().fill(Brand.green.opacity(0.7))
+                                .frame(width: 4, height: 4).padding(.top, 6)
+                            Text(line)
+                                .font(.system(size: 11.5))
+                                .foregroundColor(Brand.textSecond)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Brand.background2))
+            }
+
+            PrimaryButton(title: "重新检测", systemImage: "arrow.clockwise", enabled: !busy) {
+                result = nil
+                showDevices = false
+                showEnts = false
+                errorText = nil
+            }
+            .padding(.top, 4)
+        }
+        .brandCard(padding: 16)
+    }
+
+    private func teamText(_ r: LocalCertStore.CertInspection) -> String {
+        if r.teamName.isEmpty, r.teamId.isEmpty { return "—" }
+        if r.teamName.isEmpty { return r.teamId }
+        if r.teamId.isEmpty { return r.teamName }
+        return "\(r.teamName)（\(r.teamId)）"
+    }
+
+    private func row(_ label: String, _ value: String, mono: Bool = false, color: Color? = nil) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(label)
+                .font(.system(size: 12.5))
+                .foregroundColor(Brand.textSecond)
+                .frame(width: 84, alignment: .leading)
+            Text(value)
+                .font(.system(size: 12.5, weight: .medium, design: mono ? .monospaced : .default))
+                .foregroundColor(color ?? Brand.textPrimary)
+                .multilineTextAlignment(.leading)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func rowInner(_ label: String, _ value: String, chevron: Bool = false) -> some View {
+        HStack(spacing: 8) {
+            Text(label)
+                .font(.system(size: 12.5))
+                .foregroundColor(Brand.textSecond)
+                .frame(width: 84, alignment: .leading)
+            Text(value)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundColor(Brand.textPrimary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if chevron {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(Brand.textMuted)
+                    .rotationEffect(.degrees(showDevices || showEnts ? 90 : 0))
+            }
+        }
+    }
+
+    private func fileRow(icon: String, color: Color, title: String, value: String, picked: Bool, tap: @escaping () -> Void) -> some View {
+        Button(action: tap) {
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(color)
+                    .frame(width: 30, height: 30)
+                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(color.opacity(0.12)))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(Brand.textPrimary)
+                    Text(value)
+                        .font(.system(size: 11))
+                        .foregroundColor(picked ? Brand.textSecond : Brand.textMuted)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                Text(picked ? "重选" : "选择")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(Brand.cyan)
+            }
+            .padding(10)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Brand.cardLight)
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Brand.stroke, lineWidth: 1))
+            )
+        }
+    }
+
+    private func start() {
+        guard let p12 = p12URL else { return }
+        errorText = nil
+        busy = true
+        Task {
+            do {
+                let r = try LocalCertStore.inspect(p12: p12, password: password, prov: provURL)
+                result = r
+                showDevices = false
+                showEnts = false
+            } catch {
+                errorText = error.localizedDescription
+            }
+            busy = false
         }
     }
 }

@@ -312,6 +312,36 @@ final class LocalCertStore: ObservableObject {
         var expireAt: String
         var notBefore: String = ""
         var serial: String = ""
+        var country: String = ""
+        var notBeforeDate: Date?
+        var notAfterDate: Date?
+    }
+
+    /// 证书里的国家代码（C=US 这种），取第一条
+    static func certCountry(_ cert: SecCertificate) -> String {
+        let b = [UInt8](SecCertificateCopyData(cert) as Data)
+        let oid: [UInt8] = [0x06, 0x03, 0x55, 0x04, 0x06]   // 2.5.4.6 countryName
+        guard b.count > oid.count else { return "" }
+        var i = 0
+        while i + oid.count < b.count {
+            if Array(b[i..<(i + oid.count)]) == oid {
+                var j = i + oid.count
+                let tag = b[j]; j += 1
+                var len = Int(b[j]); j += 1
+                if len & 0x80 != 0 {
+                    let n = len & 0x7f
+                    guard n > 0, n <= 2, j + n < b.count else { return "" }
+                    len = 0
+                    for _ in 0..<n { len = (len << 8) | Int(b[j]); j += 1 }
+                }
+                if (tag == 0x13 || tag == 0x0C), j + len <= b.count,
+                   let s = String(bytes: b[j..<(j + len)], encoding: .utf8), !s.isEmpty {
+                    return s
+                }
+            }
+            i += 1
+        }
+        return ""
     }
 
     struct DERTLV {
@@ -423,7 +453,9 @@ final class LocalCertStore: ObservableObject {
         serial = meta.serial
 
         if name.isEmpty { name = "本地证书" }
-        return P12Info(name: name, teamId: team, expireAt: expire, notBefore: notBefore, serial: serial)
+        return P12Info(name: name, teamId: team, expireAt: expire, notBefore: notBefore, serial: serial,
+                       country: certCountry(cert),
+                       notBeforeDate: meta.notBefore, notAfterDate: meta.notAfter)
     }
 
     struct ProvisionInfo {
@@ -439,6 +471,9 @@ final class LocalCertStore: ObservableObject {
         var uuid = ""
         var appId = ""
         var entitlements: [String] = []
+        var deviceList: [String] = []
+        var expireDate: Date?
+        var createdDate: Date?
     }
 
     /// 把 Entitlements 翻成人能看懂的权限清单
@@ -499,10 +534,11 @@ final class LocalCertStore: ObservableObject {
         info.teamId = (dict["TeamIdentifier"] as? [String])?.first ?? ""
         info.teamName = dict["TeamName"] as? String ?? ""
         info.uuid = dict["UUID"] as? String ?? ""
-        if let d = dict["ExpirationDate"] as? Date { info.expireAt = shortDateString(d) }
-        if let d = dict["CreationDate"] as? Date { info.created = shortDateString(d) }
+        if let d = dict["ExpirationDate"] as? Date { info.expireAt = shortDateString(d); info.expireDate = d }
+        if let d = dict["CreationDate"] as? Date { info.created = shortDateString(d); info.createdDate = d }
         let devices = dict["ProvisionedDevices"] as? [String] ?? []
         info.devices = devices.count
+        info.deviceList = devices
         info.allDevices = dict["ProvisionsAllDevices"] as? Bool ?? false
         let ent = dict["Entitlements"] as? [String: Any] ?? [:]
         info.appId = ent["application-identifier"] as? String ?? ""
@@ -513,6 +549,73 @@ final class LocalCertStore: ObservableObject {
         info.entitlements = entitlementLines(ent)
         return info
     }
+
+    // MARK: - 上传证书检测（只读不落地）
+
+    struct CertInspection {
+        var country = ""
+        var teamId = ""
+        var commonName = ""
+        var certCreated = ""
+        var certExpire = ""
+        var certValid = false
+        var profileName = ""
+        var profileUuid = ""
+        var teamName = ""
+        var appId = ""
+        var profileCreated = ""
+        var profileExpire = ""
+        var devices: [String] = []
+        var entitlements: [String] = []
+        var allDevices = false
+        var bundleId = ""
+    }
+
+    /// 直接解析用户选中的 p12 / mobileprovision，不复制、不入库
+    static func inspect(p12: URL, password: String, prov: URL?) throws -> CertInspection {
+        let scoped = p12.startAccessingSecurityScopedResource()
+        defer { if scoped { p12.stopAccessingSecurityScopedResource() } }
+
+        let info = try parseP12(p12, password: password)
+        var r = CertInspection()
+        r.country = info.country
+        r.teamId = info.teamId
+        r.commonName = info.name
+        if let d = info.notBeforeDate { r.certCreated = fullDateString(d) }
+        if let d = info.notAfterDate {
+            r.certExpire = fullDateString(d)
+            r.certValid = d > Date()
+        }
+
+        if let prov {
+            let q = prov.startAccessingSecurityScopedResource()
+            defer { if q { prov.stopAccessingSecurityScopedResource() } }
+            let meta = try parseProvision(prov)
+            r.profileName = meta.name
+            r.profileUuid = meta.uuid
+            r.teamName = meta.teamName
+            r.appId = meta.appId
+            r.bundleId = meta.bundleId
+            r.allDevices = meta.allDevices
+            r.devices = meta.deviceList
+            r.entitlements = meta.entitlements
+            if let d = meta.createdDate { r.profileCreated = fullDateString(d) }
+            if let d = meta.expireDate { r.profileExpire = fullDateString(d) }
+            if r.teamId.isEmpty { r.teamId = meta.teamId }
+            if r.certExpire.isEmpty {
+                r.certExpire = meta.expireAt
+                r.certValid = (meta.expireDate ?? Date()) > Date()
+            }
+        }
+        return r
+    }
+}
+
+func fullDateString(_ d: Date) -> String {
+    let f = DateFormatter()
+    f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+    f.locale = Locale(identifier: "en_US_POSIX")
+    return f.string(from: d)
 }
 
 func shortDateString(_ d: Date) -> String {
