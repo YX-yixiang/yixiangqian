@@ -1703,9 +1703,8 @@ final class LocalInstallServer {
         keepAlive()
         InstallAudioKeeper.shared.start()
         let local = makeInstallURL(host: "127.0.0.1", port: p)
-        let lan = Self.wifiIPv4().flatMap { makeInstallURL(host: $0, port: p) }
-        InstallLog.shared.add("本地服务端口 \(p)；回环=\(local?.absoluteString ?? "无")；局域网=\(lan?.absoluteString ?? "无")")
-        return (local, lan)
+        InstallLog.shared.add("本地服务端口 \(p)；安装地址=\(local?.absoluteString ?? "无")")
+        return (local, nil)
     }
 
     private func makeInstallURL(host: String, port: UInt16) -> URL? {
@@ -1788,10 +1787,12 @@ final class LocalInstallServer {
         for candidate in UInt16(8700)...UInt16(8790) {
             guard let p = NWEndpoint.Port(rawValue: candidate) else { continue }
 
-            // 监听全部网卡：这样 127.0.0.1 和局域网 IP 都能访问，系统拒绝回环时可以换局域网地址
+            // 只监听回环：轻松签/锤子助手都是把服务绑在 localhost 上（GCDWebServerOption_BindToLocalhost），
+            // 绑全网卡在 iOS 14+ 会牵扯「本地网络」权限，回环反而更稳。
             let params = NWParameters.tcp
             params.allowLocalEndpointReuse = true
-            let l = try? NWListener(using: params, on: p)
+            params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: p)
+            let l = try? NWListener(using: params)
             guard let listener = l else { continue }
 
             var ready = false
