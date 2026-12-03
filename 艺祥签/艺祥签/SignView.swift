@@ -1495,7 +1495,41 @@ struct SignOptionsSheet: View {
     }
 
     private func install(_ r: LocalSignResult) {
-        installViaServer(r.ipa, name: r.name, bundleId: r.bundleId, version: r.version)
+        // 本机 127.0.0.1 临时服务会被系统安装器拒绝，改用服务器中转（分片上传 → https 安装链接）。
+        state.showToast(.init(text: "正在上传安装包…", isError: false))
+        var lastPct = -1
+        Task {
+            do {
+                let pub = try await APIClient.shared.publishSignedIPA(fileURL: r.ipa, name: r.name,
+                                                                     bundleId: r.bundleId, version: r.version) { p in
+                    let pct = Int(p * 100)
+                    guard pct >= lastPct + 20 || pct == 100 else { return }
+                    lastPct = pct
+                    DispatchQueue.main.async {
+                        state.showToast(.init(text: "正在上传安装包 \(pct)%", isError: false))
+                    }
+                }
+                await MainActor.run {
+                    state.showToast(.init(text: "已上传，正在唤起系统安装…", isError: false))
+                    InstallHelper.install(pub.installUrl, fallback: nil)
+                }
+            } catch {
+                await MainActor.run {
+                    state.showToast(.init(text: "服务器中转失败：\(error.localizedDescription)", isError: true))
+                    DeviceInstaller.shared.install(ipa: r.ipa, bundleId: r.bundleId,
+                                                   version: r.version, title: r.name) { outcome in
+                        switch outcome {
+                        case .started:
+                            state.showToast(.init(text: "已交给系统安装，回桌面看进度即可", isError: false))
+                        case .ota(let link):
+                            InstallHelper.install(link, fallback: nil)
+                        case .failed(let reason):
+                            state.showToast(.init(text: "安装没起来（\(reason)），可到「文件 → 已签名的 IPA」分享安装", isError: true))
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private func pickProfile(for cert: LocalCert) {
