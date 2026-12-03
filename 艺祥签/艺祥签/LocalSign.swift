@@ -1769,21 +1769,34 @@ final class DeviceInstaller {
         let finish: (Outcome) -> Void = { o in DispatchQueue.main.async { completion(o) } }
         DispatchQueue.main.async { self.keepAlive() }
 
-        let links = LocalInstallServer.shared.installLinks(ipa: ipa,
-                                                          bundleId: bundleId,
-                                                          version: version,
-                                                          title: title)
-        var urls: [String] = []
-        // 局域网地址优先：部分系统版本直接拒绝 127.0.0.1 的 manifest
-        if let lan = links.lan { urls.append(lan.absoluteString) }
-        if let local = links.local { urls.append(local.absoluteString) }
-        guard !urls.isEmpty else {
-            finish(.failed("本机安装服务启动失败"))
-            return
-        }
-        LocalInstallServer.shared.selfCheck { ok in
-            if ok { finish(.ota(urls)) }
-            else { finish(.failed("本机安装服务没有响应")) }
+        // 1) 先走系统安装服务（轻松签就是这条）：把 IPA 直接交给 installd，不开端口、不经过任何服务器。
+        //    接口不存在或没有权限时不会抛异常（ObjC 层已用 @try 包住），失败再退回本地 OTA。
+        DispatchQueue.global(qos: .userInitiated).async {
+            var sysErr: NSString?
+            let handed = YXQSystemInstall(ipa.path, &sysErr)
+            if handed {
+                finish(.started)
+                return
+            }
+            let sysReason = (sysErr as String?) ?? "未知"
+
+            // 2) 退回本机临时 HTTP 服务（局域网地址优先，回环地址兜底）
+            DispatchQueue.main.async {
+                let links = LocalInstallServer.shared.installLinks(ipa: ipa,
+                                                                  bundleId: bundleId,
+                                                                  version: version,
+                                                                  title: title)
+                var urls: [String] = []
+                if let lan = links.lan { urls.append(lan.absoluteString) }
+                if let local = links.local { urls.append(local.absoluteString) }
+                LocalInstallServer.shared.selfCheck { ok in
+                    if ok, !urls.isEmpty {
+                        finish(.ota(urls))
+                    } else {
+                        finish(.failed("系统安装接口 \(sysReason)；本地安装服务也没起来"))
+                    }
+                }
+            }
         }
     }
 

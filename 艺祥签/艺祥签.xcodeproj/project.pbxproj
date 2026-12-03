@@ -27,6 +27,7 @@
 		AA0000000000000000000037 /* UpdatePromptView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000036 /* UpdatePromptView.swift */; };
 		AA0000000000000000000039 /* YixiangQianApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000038 /* YixiangQianApp.swift */; };
 		AA000000000000000000003B /* ZsignBridgeShim.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000003A /* ZsignBridgeShim.swift */; };
+		AA0000000000000000000046 /* SystemInstall.mm in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000045 /* SystemInstall.mm */; };
 		AA0000000000000000000041 /* MachOInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000040 /* MachOInspector.swift */; };
 		AA0000000000000000000043 /* ZsignSigner in Frameworks */ = {isa = PBXBuildFile; productRef = AA0000000000000000000044 /* ZsignSigner */; };
 		AA0000000000000000000012 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000010 /* Assets.xcassets */; };
@@ -57,6 +58,8 @@
 		AA0000000000000000000038 /* YixiangQianApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YixiangQianApp.swift; sourceTree = "<group>"; };
 		AA000000000000000000003A /* ZsignBridgeShim.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZsignBridgeShim.swift; sourceTree = "<group>"; };
 		AA0000000000000000000040 /* MachOInspector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MachOInspector.swift; sourceTree = "<group>"; };
+		AA0000000000000000000045 /* SystemInstall.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = SystemInstall.mm; sourceTree = "<group>"; };
+		AA0000000000000000000047 /* SystemInstall.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SystemInstall.h; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -103,6 +106,8 @@
 				AA0000000000000000000038 /* YixiangQianApp.swift */,
 				AA000000000000000000003A /* ZsignBridgeShim.swift */,
 				AA0000000000000000000040 /* MachOInspector.swift */,
+				AA0000000000000000000045 /* SystemInstall.mm */,
+				AA0000000000000000000047 /* SystemInstall.h */,
 				AA0000000000000000000010 /* Assets.xcassets */,
 				AA0000000000000000000011 /* Info.plist */,
 			);
@@ -214,6 +219,7 @@
 				AA0000000000000000000039 /* YixiangQianApp.swift in Sources */,
 				AA000000000000000000003B /* ZsignBridgeShim.swift in Sources */,
 				AA0000000000000000000041 /* MachOInspector.swift in Sources */,
+				AA0000000000000000000046 /* SystemInstall.mm in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -371,6 +377,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.yxqsign.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = "艺祥签/艺祥签-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -394,6 +401,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.yxqsign.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = "艺祥签/艺祥签-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
