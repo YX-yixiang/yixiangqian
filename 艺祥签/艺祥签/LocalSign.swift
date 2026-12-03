@@ -2317,7 +2317,8 @@ final class DeviceInstaller {
         guard let appPath else { return (nil, nil, nil) }
         let plist = (appPath as NSString).appendingPathComponent("Info.plist")
         guard let d = FileManager.default.contents(atPath: plist),
-              let dict = (try? PropertyListSerialization.propertyList(from: d, options: [], format: nil)) as? [String: Any] else {
+              let obj = try? PropertyListSerialization.propertyList(from: d, options: [], format: nil),
+              let dict = obj as? [String: Any] else {
             return (nil, nil, nil)
         }
         let bid = dict["CFBundleIdentifier"] as? String
