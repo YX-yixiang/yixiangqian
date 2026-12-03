@@ -353,7 +353,14 @@ struct SignView: View {
             state.showToast(.init(text: "本机安装服务启动失败", isError: true))
             return
         }
-        InstallHelper.install(link.absoluteString, fallback: nil)
+        LocalInstallServer.shared.selfCheck { ok in
+            if ok {
+                InstallHelper.install(link.absoluteString, fallback: nil)
+            } else {
+                state.showToast(.init(text: "本机安装服务没起来（127.0.0.1 无响应），已弹出分享，可先用其他工具装", isError: true))
+                shareFile(url)
+            }
+        }
     }
 
     private func shareFile(_ url: URL) {
@@ -1317,12 +1324,76 @@ struct SignOptionsSheet: View {
     // MARK: 动作
 
     private func pickIcon() {
-        FilePickerCoordinator.present([.png]) { url in
-            guard let url else { return }
-            let dst = FileManager.default.temporaryDirectory.appendingPathComponent("icon-\(UUID().uuidString).png")
-            try? FileManager.default.copyItem(at: url, to: dst)
-            opt.iconPath = dst.path
+        let sheet = UIAlertController(title: "更换图标", message: "图标会压成 1024×1024 的 PNG 打进包里", preferredStyle: .actionSheet)
+
+        sheet.addAction(UIAlertAction(title: "文件", style: .default) { _ in
+            FilePickerCoordinator.present([.png, .jpeg]) { url in
+                guard let url else { return }
+                let dst = FileManager.default.temporaryDirectory.appendingPathComponent("icon-\(UUID().uuidString).png")
+                try? FileManager.default.removeItem(at: dst)
+                if url.pathExtension.lowercased() == "png" {
+                    try? FileManager.default.copyItem(at: url, to: dst)
+                    opt.iconPath = dst.path
+                } else if let img = UIImage(contentsOfFile: url.path), let saved = self.saveIconImage(img) {
+                    opt.iconPath = saved.path
+                }
+            }
+        })
+
+        if UIImagePickerController.isSourceTypeAvailable(.camera) {
+            sheet.addAction(UIAlertAction(title: "相机", style: .default) { _ in
+                ImagePickerCoordinator.present(source: .camera) { img in
+                    if let img, let saved = self.saveIconImage(img) { self.opt.iconPath = saved.path }
+                }
+            })
         }
+
+        if UIImagePickerController.isSourceTypeAvailable(.photoLibrary) {
+            sheet.addAction(UIAlertAction(title: "相册", style: .default) { _ in
+                ImagePickerCoordinator.present(source: .photoLibrary) { img in
+                    if let img, let saved = self.saveIconImage(img) { self.opt.iconPath = saved.path }
+                }
+            })
+        }
+
+        sheet.addAction(UIAlertAction(title: "取消", style: .cancel))
+        if let pop = sheet.popoverPresentationController {
+            pop.sourceView = UIApplication.shared.windows.first
+            pop.sourceRect = CGRect(x: UIScreen.main.bounds.midX, y: UIScreen.main.bounds.midY, width: 1, height: 1)
+            pop.permittedArrowDirections = []
+        }
+        topPresenter()?.present(sheet, animated: true)
+    }
+
+    /// 相册 / 相机图统一裁成方图并压到 1024，避免非 PNG 或超大图打不进包
+    private func saveIconImage(_ image: UIImage) -> URL? {
+        let side: CGFloat = 1024
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: side, height: side))
+        let out = renderer.image { _ in
+            let w = max(image.size.width, 1)
+            let h = max(image.size.height, 1)
+            let scale = max(side / w, side / h)
+            let dw = w * scale
+            let dh = h * scale
+            image.draw(in: CGRect(x: (side - dw) / 2, y: (side - dh) / 2, width: dw, height: dh))
+        }
+        guard let data = out.pngData() else { return nil }
+        let dst = FileManager.default.temporaryDirectory.appendingPathComponent("icon-\(UUID().uuidString).png")
+        do {
+            try data.write(to: dst)
+            return dst
+        } catch {
+            return nil
+        }
+    }
+
+    private func topPresenter() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let window = scenes.flatMap { $0.windows }.first(where: { $0.isKeyWindow }) ?? scenes.first?.windows.first
+        var top = window?.rootViewController
+        while let p = top?.presentedViewController { top = p }
+        if let nav = top as? UINavigationController { return nav.visibleViewController ?? nav }
+        return top
     }
 
     /// 加入内置注入运行库（ElleKit），加了它 deb 里的 hook 插件才能真正生效
@@ -1406,7 +1477,13 @@ struct SignOptionsSheet: View {
             state.showToast(.init(text: "本机安装服务启动失败", isError: true))
             return
         }
-        InstallHelper.install(link.absoluteString, fallback: nil)
+        LocalInstallServer.shared.selfCheck { ok in
+            guard ok else {
+                state.showToast(.init(text: "本机安装服务没起来（127.0.0.1 无响应），请再点一次安装；仍失败就在「文件 → 已签名的 IPA」里分享安装", isError: true))
+                return
+            }
+            InstallHelper.install(link.absoluteString, fallback: nil)
+        }
     }
 
     private func pickProfile(for cert: LocalCert) {

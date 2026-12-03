@@ -1435,6 +1435,7 @@ final class LocalInstallServer {
     private var listener: NWListener?
     private var ipaURL: URL?
     private var manifest = Data()
+    private var bgTask: UIBackgroundTaskIdentifier = .invalid
     private(set) var port: UInt16 = 0
 
     func installLink(ipa: URL, bundleId: String, version: String, title: String) -> URL? {
@@ -1442,31 +1443,77 @@ final class LocalInstallServer {
         guard let p = start() else { return nil }
         port = p
         manifest = Self.makeManifest(port: p, bundleId: bundleId, version: version, title: title)
+        keepAlive()
         return URL(string: "itms-services://?action=download-manifest&url=http://127.0.0.1:\(p)/app.plist")
+    }
+
+    /// 拉起系统安装前自测一次：本机端口必须真的能返回 manifest
+    func selfCheck(completion: @escaping (Bool) -> Void) {
+        guard port != 0, let u = URL(string: "http://127.0.0.1:\(port)/app.plist") else {
+            completion(false)
+            return
+        }
+        var req = URLRequest(url: u)
+        req.timeoutInterval = 5
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let ok = code == 200 && (data?.count ?? 0) > 10
+            DispatchQueue.main.async { completion(ok) }
+        }.resume()
     }
 
     func stop() {
         listener?.cancel()
         listener = nil
+        endBackground()
+    }
+
+    /// 安装过程中保持后台存活，否则 App 一退到后台服务就被挂起，系统拉取 manifest 会失败
+    private func keepAlive() {
+        endBackground()
+        bgTask = UIApplication.shared.beginBackgroundTask(withName: "yxq.local.install") { [weak self] in
+            self?.endBackground()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 240) { [weak self] in self?.endBackground() }
+    }
+
+    private func endBackground() {
+        guard bgTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(bgTask)
+        bgTask = .invalid
     }
 
     private func start() -> UInt16? {
         stop()
         for candidate in UInt16(8700)...UInt16(8790) {
-            guard let port = NWEndpoint.Port(rawValue: candidate), let l = try? NWListener(using: .tcp, on: port) else { continue }
+            guard let p = NWEndpoint.Port(rawValue: candidate) else { continue }
+
+            // 显式绑到 127.0.0.1（IPv4），避免只监听 IPv6 导致系统连 127.0.0.1 被拒
+            let params = NWParameters.tcp
+            params.allowLocalEndpointReuse = true
+            params.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host("127.0.0.1"), port: p)
+            var l = try? NWListener(using: params, on: p)
+            if l == nil {
+                let fallback = NWParameters.tcp
+                fallback.allowLocalEndpointReuse = true
+                l = try? NWListener(using: fallback, on: p)
+            }
+            guard let listener = l else { continue }
+
             var ready = false
-            l.stateUpdateHandler = { (st: NWListener.State) in
+            listener.stateUpdateHandler = { (st: NWListener.State) in
                 if case .ready = st { ready = true }
             }
-            l.newConnectionHandler = { [weak self] conn in self?.handle(conn) }
-            l.start(queue: DispatchQueue.global(qos: .userInitiated))
+            listener.newConnectionHandler = { [weak self] conn in self?.handle(conn) }
+            listener.start(queue: DispatchQueue.global(qos: .userInitiated))
             let deadline = Date().addingTimeInterval(2)
             while !ready && Date() < deadline { usleep(30_000) }
             if ready {
-                listener = l
+                self.listener = listener
                 return candidate
             }
-            l.cancel()
+            listener.cancel()
         }
         return nil
     }
@@ -1487,60 +1534,119 @@ final class LocalInstallServer {
 
     private func handle(_ conn: NWConnection) {
         conn.start(queue: DispatchQueue.global(qos: .userInitiated))
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, _, _ in
-            guard let self, let data, let text = String(data: data, encoding: .utf8),
-                  let firstLine = text.split(separator: "\r\n").first else {
-                conn.cancel(); return
-            }
-            let parts = firstLine.split(separator: " ")
-            let path = parts.count > 1 ? String(parts[1]) : "/"
+        readRequest(conn, buffer: Data())
+    }
 
-            if path.contains("app.plist") {
-                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: \(self.manifest.count)\r\nConnection: close\r\n\r\n"
-                conn.send(content: Data(head.utf8), completion: .contentProcessed { _ in
-                    conn.send(content: self.manifest, completion: .contentProcessed { _ in conn.cancel() })
-                })
-            } else if path.contains("app.ipa"), let url = self.ipaURL {
-                self.sendFile(conn, url: url)
-            } else {
-                let body = Data("not found".utf8)
-                let head = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
-                conn.send(content: Data(head.utf8), completion: .contentProcessed { _ in
-                    conn.send(content: body, completion: .contentProcessed { _ in conn.cancel() })
-                })
+    /// 一次 receive 不保证拿到完整请求头，这里累积到 \r\n\r\n
+    private func readRequest(_ conn: NWConnection, buffer: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, isDone, _ in
+            guard let self else { conn.cancel(); return }
+            var buf = buffer
+            if let data { buf.append(data) }
+            let text = String(data: buf, encoding: .utf8) ?? ""
+            if !text.contains("\r\n\r\n") && !isDone && buf.count < 65536 {
+                self.readRequest(conn, buffer: buf)
+                return
             }
+            self.route(conn, request: text)
         }
     }
 
-    private func sendFile(_ conn: NWConnection, url: URL) {
+    private func route(_ conn: NWConnection, request: String) {
+        let lines = request.components(separatedBy: "\r\n")
+        guard let first = lines.first else { conn.cancel(); return }
+        let parts = first.split(separator: " ")
+        let method = parts.count > 0 ? String(parts[0]).uppercased() : "GET"
+        let path = parts.count > 1 ? String(parts[1]) : "/"
+        var rangeStart = 0
+        var rangeEnd: Int?
+        for line in lines where line.lowercased().hasPrefix("range:") {
+            let v = line.split(separator: "=", maxSplits: 1).last.map(String.init) ?? ""
+            let pieces = v.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+            rangeStart = Int(pieces.first ?? "") ?? 0
+            if pieces.count > 1 { rangeEnd = Int(pieces[1]) }
+        }
+
+        if path.contains("app.plist") {
+            let body = manifest
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/xml; charset=utf-8\r\nContent-Length: \(body.count)\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+            conn.send(content: Data(head.utf8), completion: .contentProcessed { _ in
+                if method == "HEAD" { conn.cancel(); return }
+                conn.send(content: body, completion: .contentProcessed { _ in conn.cancel() })
+            })
+        } else if path.contains("app.ipa"), let url = ipaURL {
+            sendFile(conn, url: url, start: rangeStart, end: rangeEnd, headOnly: method == "HEAD")
+        } else {
+            let body = Data("not found".utf8)
+            let head = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+            conn.send(content: Data(head.utf8), completion: .contentProcessed { _ in
+                conn.send(content: body, completion: .contentProcessed { _ in conn.cancel() })
+            })
+        }
+    }
+
+    private func sendFile(_ conn: NWConnection, url: URL, start: Int, end: Int?, headOnly: Bool) {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let size = attrs[.size] as? Int else { conn.cancel(); return }
-        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: \(size)\r\nConnection: close\r\n\r\n"
-        conn.send(content: Data(head.utf8), completion: .contentProcessed { _ in
-            guard let fh = try? FileHandle(forReadingFrom: url) else { conn.cancel(); return }
-            var pump: (() -> Void)!
-            pump = {
-                let chunk = (try? fh.read(upToCount: 262_144)) ?? nil
+              let total = (attrs[.size] as? NSNumber)?.intValue, total > 0 else { conn.cancel(); return }
+        let from = max(0, min(start, total - 1))
+        let to = max(from, min(end ?? (total - 1), total - 1))
+        let length = to - from + 1
+        let partial = start > 0 || end != nil
+
+        var head = "HTTP/1.1 \(partial ? "206 Partial Content" : "200 OK")\r\n"
+        head += "Content-Type: application/octet-stream\r\n"
+        head += "Content-Length: \(length)\r\n"
+        head += "Accept-Ranges: bytes\r\n"
+        if partial { head += "Content-Range: bytes \(from)-\(to)/\(total)\r\n" }
+        head += "Connection: close\r\n\r\n"
+
+        conn.send(content: Data(head.utf8), completion: .contentProcessed { [weak self] _ in
+            guard let self, !headOnly else { conn.cancel(); return }
+            self.pump(conn, url: url, offset: from, remaining: length)
+        })
+    }
+
+    private func pump(_ conn: NWConnection, url: URL, offset: Int, remaining: Int) {
+        guard remaining > 0, let fh = try? FileHandle(forReadingFrom: url) else {
+            conn.send(content: Data(), contentContext: .finalMessage, isComplete: true,
+                      completion: .contentProcessed { _ in conn.cancel() })
+            return
+        }
+        do {
+            try fh.seek(toOffset: UInt64(offset))
+            var left = remaining
+            var pumpNext: (() -> Void)!
+            pumpNext = { [weak self] in
+                guard left > 0 else {
+                    try? fh.close()
+                    conn.send(content: Data(), contentContext: .finalMessage, isComplete: true,
+                              completion: .contentProcessed { _ in conn.cancel() })
+                    return
+                }
+                let want = min(left, 512 * 1024)
+                let chunk = (try? fh.read(upToCount: want)) ?? nil
                 if let chunk, !chunk.isEmpty {
+                    left -= chunk.count
                     conn.send(content: chunk, completion: .contentProcessed { err in
                         if err != nil {
                             try? fh.close()
                             conn.cancel()
                         } else {
-                            pump()
+                            pumpNext()
                         }
                     })
                 } else {
                     try? fh.close()
-                    conn.send(content: Data(), contentContext: .finalMessage, isComplete: true,
-                              completion: .contentProcessed { _ in conn.cancel() })
+                    conn.cancel()
                 }
             }
-            pump()
-        })
+            pumpNext()
+        } catch {
+            try? fh.close()
+            conn.cancel()
+        }
     }
 }
-
 // MARK: - 获取本机 UDID（本地临时描述文件 + 回传）
 
 final class UdidFetcher: ObservableObject {

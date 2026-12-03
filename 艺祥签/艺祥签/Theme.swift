@@ -662,8 +662,9 @@ final class ImagePickerCoordinator: NSObject, UIImagePickerControllerDelegate, U
 
     private var completion: ((UIImage?) -> Void)?
 
-    static func present(onPick: @escaping (UIImage?) -> Void) {
-        guard UIImagePickerController.isSourceTypeAvailable(.photoLibrary) else {
+    static func present(source: UIImagePickerController.SourceType = .photoLibrary,
+                        onPick: @escaping (UIImage?) -> Void) {
+        guard UIImagePickerController.isSourceTypeAvailable(source) else {
             onPick(nil)
             return
         }
@@ -672,7 +673,7 @@ final class ImagePickerCoordinator: NSObject, UIImagePickerControllerDelegate, U
         alive = c
 
         let picker = UIImagePickerController()
-        picker.sourceType = .photoLibrary
+        picker.sourceType = source
         picker.delegate = c
         picker.allowsEditing = false
 
