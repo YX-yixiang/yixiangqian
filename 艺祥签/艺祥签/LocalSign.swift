@@ -892,9 +892,9 @@ final class LocalSigner {
             if options.modifyOnly {
                 // 只改包、不重签
                 guard yxq_zip(unpack.path, out.path, Int32(options.zipLevel)) == 0 else { throw LocalSignError.zip }
-            if usingWorkspace != nil { WorkspaceCache.clear(ipa) }
                 let info = Self.readInfo(app)
                 iconBox.path = Self.exportIcon(app: app, destDir: signedDir, key: stamp)
+                if usingWorkspace != nil { WorkspaceCache.clear(ipa) }
                 return LocalSignResult(ipa: out,
                                        bundleId: info.bundleId.isEmpty ? certBundle : info.bundleId,
                                        version: info.version,
@@ -928,7 +928,6 @@ final class LocalSigner {
             InstallLog.shared.add("签名自检：描述文件 \(provData.isEmpty ? "缺失" : "已写入 \(provData.count) 字节") · team \(team.isEmpty ? "无" : team)\(teamOK ? " 匹配" : " 不匹配") · CodeResources \(FileManager.default.fileExists(atPath: csFile.path) ? "已生成" : "缺失")")
 
             guard yxq_zip(unpack.path, out.path, Int32(options.zipLevel)) == 0 else { throw LocalSignError.zip }
-            if usingWorkspace != nil { WorkspaceCache.clear(ipa) }
 
             let info = Self.readInfo(app)
             // 产物结构检查：Payload 目录、_CodeSignature 有没有真的打进 zip
@@ -939,8 +938,12 @@ final class LocalSigner {
                 return String(parts.first ?? "")
             }
             let hasCS = entryRaw.contains("_CodeSignature/CodeResources")
-            InstallLog.shared.add("产物检查：\(entries.count) 个条目 · 起始 \(names.joined(separator: " | ")) · CodeResources \(hasCS ? "在包里" : "不在包里")")
+            let outSize = ((try? FileManager.default.attributesOfItem(atPath: out.path))?[.size] as? NSNumber)?.intValue ?? 0
+            InstallLog.shared.add("产物检查：\(entries.count) 个条目 · 起始 \(names.joined(separator: " | ")) · CodeResources \(hasCS ? "在包里" : "不在包里") · 包大小 \(Self.sizeText(outSize))")
+            // 一个条目都没有 = 打包失败，这种包递系统只会「闪一下图标」，直接报错别装
+            if entries.isEmpty { try? FileManager.default.removeItem(at: out); throw LocalSignError.zip }
             iconBox.path = Self.exportIcon(app: app, destDir: signedDir, key: stamp)
+            if usingWorkspace != nil { WorkspaceCache.clear(ipa) }
             return LocalSignResult(ipa: out,
                                    bundleId: info.bundleId.isEmpty ? certBundle : info.bundleId,
                                    version: info.version,

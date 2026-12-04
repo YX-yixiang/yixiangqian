@@ -232,60 +232,149 @@ func yxq_zip_list(_ zipPath: String) -> String {
     return lines.joined(separator: "\n")
 }
 
-/// 无压缩 ZIP（stored），用于本机把目录重新打成 IPA。兼容标准 unzip。
+/// 无压缩 ZIP（stored）：流式写盘。几百 MB、上万条目的包也不会把内存吃爆。
+/// 旧实现是「每个文件整包读进内存 + 整份 zip 拼在一个 Data 里」，446MB 的小红书直接把条目丢掉，
+/// 打出来的 IPA iOS 读不了 —— 「装完图标消失」就是这么来的。
 @discardableResult
 func yxq_zip(_ baseDir: String, _ outIpa: String, _ level: Int32) -> Int32 {
     _ = level
     let fm = FileManager.default
     let base = URL(fileURLWithPath: baseDir, isDirectory: true)
-    guard let en = fm.enumerator(at: base, includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey]) else { return -1 }
-    var entries: [(String, Data, UInt32)] = []
-    for case let url as URL in en {
-        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+    guard let en = fm.enumerator(at: base, includingPropertiesForKeys: [.isDirectoryKey]) else { return -1 }
+    var items: [(rel: String, url: URL, isDir: Bool)] = []
+    while let url = en.nextObject() as? URL {
+        let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
         let rel = url.path.replacingOccurrences(of: base.path + "/", with: "")
-        guard !rel.isEmpty else { continue }
-        if values?.isDirectory == true {
-            entries.append((rel + "/", Data(), 0))
-        } else {
-            guard let data = try? Data(contentsOf: url) else { continue }
-            entries.append((rel, data, crc32(data)))
-        }
+        if rel.isEmpty { continue }
+        items.append((rel, url, isDir))
     }
-    var out = Data()
-    var central = Data()
-    for (name, data, crc) in entries {
-        let nameData = Data(name.utf8)
-        let offset = UInt32(out.count)
-        var local = Data()
-        local.append(contentsOf: [UInt8(0x50), UInt8(0x4B), UInt8(0x03), UInt8(0x04)])
-        local.append(u16: 20); local.append(u16: 0); local.append(u16: 0)
-        local.append(u16: 0); local.append(u16: 0)
-        local.append(u32: crc)
-        local.append(u32: UInt32(data.count)); local.append(u32: UInt32(data.count))
-        local.append(u16: UInt16(nameData.count)); local.append(u16: 0)
-        local.append(nameData); local.append(data)
-        out.append(local)
+    items.sort { $0.rel < $1.rel }
 
-        central.append(contentsOf: [UInt8(0x50), UInt8(0x4B), UInt8(0x01), UInt8(0x02)])
-        central.append(u16: 20); central.append(u16: 20); central.append(u16: 0); central.append(u16: 0)
-        central.append(u16: 0); central.append(u16: 0)
-        central.append(u32: crc)
-        central.append(u32: UInt32(data.count)); central.append(u32: UInt32(data.count))
-        central.append(u16: UInt16(nameData.count)); central.append(u16: 0); central.append(u16: 0)
-        central.append(u16: 0); central.append(u16: 0); central.append(u32: 0)
-        central.append(u32: offset)
-        central.append(nameData)
+    fm.createFile(atPath: outIpa, contents: nil, attributes: nil)
+    guard let fh = try? FileHandle(forWritingTo: URL(fileURLWithPath: outIpa)) else { return -2 }
+
+    var offset: UInt64 = 0
+    var central = Data()
+    var count: UInt64 = 0
+
+    func write(_ data: Data) {
+        fh.write(data)
+        offset += UInt64(data.count)
     }
-    let cdOffset = UInt32(out.count)
-    out.append(central)
-    out.append(contentsOf: [UInt8(0x50), UInt8(0x4B), UInt8(0x05), UInt8(0x06)])
-    out.append(u16: 0); out.append(u16: 0)
-    out.append(u16: UInt16(entries.count)); out.append(u16: UInt16(entries.count))
-    out.append(u32: UInt32(central.count)); out.append(u32: cdOffset)
-    out.append(u16: 0)
-    do { try out.write(to: URL(fileURLWithPath: outIpa), options: .atomic); return 0 } catch { return -2 }
+
+    for item in items {
+        let name = item.isDir ? item.rel + "/" : item.rel
+        guard let nameData = name.data(using: .utf8), nameData.count < 0xFFFF else { continue }
+        var size: UInt64 = 0
+        var crc: UInt32 = 0
+        if !item.isDir {
+            guard let attrs = try? fm.attributesOfItem(atPath: item.url.path),
+                  let n = (attrs[.size] as? NSNumber)?.uint64Value else { continue }
+            size = n
+            crc = fileCRC32(item.url)
+        }
+        let localOffset = offset
+        let big = size > 0xFFFF_FFFE || localOffset > 0xFFFF_FFFE
+
+        var extraLocal = Data()
+        if big {
+            extraLocal.append(u16: 0x0001); extraLocal.append(u16: 16)
+            extraLocal.append(u64: size); extraLocal.append(u64: size)
+        }
+        var lh = Data([0x50, 0x4B, 0x03, 0x04])
+        lh.append(u16: big ? 45 : 20); lh.append(u16: 0); lh.append(u16: 0)
+        lh.append(u16: 0); lh.append(u16: 0x21)
+        lh.append(u32: crc)
+        lh.append(u32: big ? 0xFFFF_FFFF : UInt32(size))
+        lh.append(u32: big ? 0xFFFF_FFFF : UInt32(size))
+        lh.append(u16: UInt16(nameData.count)); lh.append(u16: UInt16(extraLocal.count))
+        lh.append(nameData); lh.append(extraLocal)
+        write(lh)
+
+        if !item.isDir, let src = try? FileHandle(forReadingFrom: item.url) {
+            while true {
+                let chunk = src.readData(ofLength: 1 << 20)
+                if chunk.isEmpty { break }
+                write(chunk)
+            }
+            try? src.close()
+        }
+
+        var extraCentral = Data()
+        if big {
+            extraCentral.append(u16: 0x0001); extraCentral.append(u16: 24)
+            extraCentral.append(u64: size); extraCentral.append(u64: size); extraCentral.append(u64: localOffset)
+        }
+        var ch = Data([0x50, 0x4B, 0x01, 0x02])
+        ch.append(u16: 45); ch.append(u16: big ? 45 : 20); ch.append(u16: 0); ch.append(u16: 0)
+        ch.append(u16: 0); ch.append(u16: 0x21)
+        ch.append(u32: crc)
+        ch.append(u32: big ? 0xFFFF_FFFF : UInt32(size))
+        ch.append(u32: big ? 0xFFFF_FFFF : UInt32(size))
+        ch.append(u16: UInt16(nameData.count)); ch.append(u16: UInt16(extraCentral.count))
+        ch.append(u16: 0); ch.append(u16: 0)
+        ch.append(u16: 0); ch.append(u16: 0); ch.append(u32: 0)
+        ch.append(u32: big ? 0xFFFF_FFFF : UInt32(localOffset))
+        ch.append(nameData); ch.append(extraCentral)
+        central.append(ch)
+        count += 1
+    }
+
+    let cdOffset = offset
+    write(central)
+    let cdSize = UInt64(central.count)
+    let needZ64 = count > 0xFFFF || cdSize > 0xFFFF_FFFE || cdOffset > 0xFFFF_FFFE
+
+    var eocd = Data([0x50, 0x4B, 0x05, 0x06])
+    eocd.append(u16: 0); eocd.append(u16: 0)
+    eocd.append(u16: needZ64 ? 0xFFFF : UInt16(count))
+    eocd.append(u16: needZ64 ? 0xFFFF : UInt16(count))
+    eocd.append(u32: needZ64 ? 0xFFFF_FFFF : UInt32(cdSize))
+    eocd.append(u32: needZ64 ? 0xFFFF_FFFF : UInt32(cdOffset))
+    eocd.append(u16: 0)
+
+    if needZ64 {
+        let z64Start = offset
+        var z = Data([0x50, 0x4B, 0x06, 0x06])
+        z.append(u64: 44)
+        z.append(u16: 45); z.append(u16: 45)
+        z.append(u32: 0); z.append(u32: 0)
+        z.append(u64: count); z.append(u64: count)
+        z.append(u64: cdSize); z.append(u64: cdOffset)
+        write(z)
+        var loc = Data([0x50, 0x4B, 0x06, 0x07])
+        loc.append(u32: 0); loc.append(u64: z64Start); loc.append(u32: 1)
+        write(loc)
+    }
+    write(eocd)
+    try? fh.close()
+    return count > 0 ? 0 : -3
 }
 
+private let yxqCRCTable: [UInt32] = {
+    var table = [UInt32](repeating: 0, count: 256)
+    for i in 0..<256 {
+        var c = UInt32(i)
+        for _ in 0..<8 { c = (c & 1) != 0 ? (0xEDB8_8320 ^ (c >> 1)) : (c >> 1) }
+        table[i] = c
+    }
+    return table
+}()
+
+/// 分块算 CRC，不整文件进内存
+private func fileCRC32(_ url: URL) -> UInt32 {
+    guard let f = try? FileHandle(forReadingFrom: url) else { return 0 }
+    var crc: UInt32 = 0xFFFF_FFFF
+    while true {
+        let d = f.readData(ofLength: 1 << 20)
+        if d.isEmpty { break }
+        d.withUnsafeBytes { raw in
+            for b in raw { crc = yxqCRCTable[Int((crc ^ UInt32(b)) & 0xFF)] ^ (crc >> 8) }
+        }
+    }
+    try? f.close()
+    return crc ^ 0xFFFF_FFFF
+}
 private func crc32(_ data: Data) -> UInt32 {
     var table = [UInt32](repeating: 0, count: 256)
     for i in 0..<256 {
@@ -301,6 +390,9 @@ private func crc32(_ data: Data) -> UInt32 {
 private extension Data {
     mutating func append(u16 value: UInt16) {
         append(contentsOf: [UInt8(value & 0xFF), UInt8((value >> 8) & 0xFF)])
+    }
+    mutating func append(u64 value: UInt64) {
+        append(contentsOf: [UInt8(value & 0xFF), UInt8((value >> 8) & 0xFF), UInt8((value >> 16) & 0xFF), UInt8((value >> 24) & 0xFF), UInt8((value >> 32) & 0xFF), UInt8((value >> 40) & 0xFF), UInt8((value >> 48) & 0xFF), UInt8((value >> 56) & 0xFF)])
     }
     mutating func append(u32 value: UInt32) {
         append(contentsOf: [UInt8(value & 0xFF), UInt8((value >> 8) & 0xFF),
