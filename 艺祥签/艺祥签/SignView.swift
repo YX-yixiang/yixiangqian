@@ -346,6 +346,28 @@ struct SignView: View {
             ver = info.version
             title = info.name
         }
+        // 没签名的包直接装，系统取完包也会在几秒后把图标收走——先签一次再装（别的签名工具也是这个顺序）
+        if !LocalSigner.isSigned(url) {
+            guard let cert = selectedCert else {
+                state.showToast(.init(text: "这个包没有签名，先到「证书」导入一张证书再装", isError: true))
+                return
+            }
+            InstallLog.shared.add("这个包没有签名，先用当前证书签一次再装")
+            state.showToast(.init(text: "包没签名，正在签名后安装…", isError: false))
+            working = true
+            Task {
+                do {
+                    let r = try await LocalSigner.shared.sign(ipa: url, cert: cert, options: opt)
+                    NotificationCenter.default.post(name: .yxqSignedChanged, object: nil)
+                    working = false
+                    installLocally(r.ipa, name: r.name, bundleId: r.bundleId, version: r.version)
+                } catch {
+                    working = false
+                    errorText = error.localizedDescription
+                }
+            }
+            return
+        }
         installLocally(url, name: title, bundleId: bid.isEmpty ? "com.yxqsign.signed" : bid, version: ver)
     }
 

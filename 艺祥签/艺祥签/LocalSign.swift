@@ -1096,6 +1096,13 @@ final class LocalSigner {
                           appFound: staged.appFound || !indexed.isEmpty)
     }
 
+    /// 这个 IPA 到底有没有签名：看包内有没有 _CodeSignature/CodeResources（解 ZIP 目录，不解压）
+    static func isSigned(_ ipa: URL) -> Bool {
+        let raw = yxq_zip_list(ipa.path)
+        if raw.isEmpty { return false }
+        return raw.contains("_CodeSignature/CodeResources")
+    }
+
     private static func isLargeIPA(_ ipa: URL) -> Bool {
         let attrs = try? FileManager.default.attributesOfItem(atPath: ipa.path)
         let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
@@ -2385,6 +2392,7 @@ final class DeviceInstaller {
             let ipaSize = (try? FileManager.default.attributesOfItem(atPath: ipa.path)[.size] as? Int) ?? 0
             let free = Self.freeBytes()
             InstallLog.shared.add("安装包 \(Self.sizeText(ipaSize))，可用空间 \(Self.sizeText(Int(free)))")
+            InstallLog.shared.add("签名检查：\(LocalSigner.isSigned(ipa) ? "已签名" : "没有签名，系统装完会收走图标")")
             if ipaSize > 0, free > 0, free < Int64(ipaSize) * 2 {
                 InstallLog.shared.add("空间偏紧：装这个包最好留出两倍以上空间，否则安装完会被系统回收")
             }
