@@ -2141,11 +2141,12 @@ final class LocalInstallServer {
 
         server.ipaURLProvider = { [weak self] in self?.ipaURL }
         server.onRequest = { text in InstallLog.shared.add("本机请求 \(text)") }
-        let httpFrom = tlsPort == 0 ? 8710 : 8740
-        if let hp = server.start(from: httpFrom, to: httpFrom + 40) {
+        let httpFrom: UInt16 = tlsPort == 0 ? 8710 : 8740
+        let httpTo: UInt16 = httpFrom + 40
+        if let hp = server.start(from: httpFrom, to: httpTo) {
             httpPort = hp
         } else {
-            InstallLog.shared.add("本机 http 服务没起来：\(httpFrom)-\(httpFrom + 40)")
+            InstallLog.shared.add("本机 http 服务没起来：\(httpFrom)-\(httpTo)")
         }
 
         keepAlive()
