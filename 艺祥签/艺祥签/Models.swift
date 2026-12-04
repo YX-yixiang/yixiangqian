@@ -677,6 +677,14 @@ struct AppUpdate: Decodable, Identifiable {
         if raw.isEmpty { return nil }
         return URL(string: raw)
     }
+
+    /// 直连更新包地址：带 build 和随机参数，避开 iOS / CDN 对同一 URL 的旧包缓存
+    /// （以前清单和 ipa 都是固定地址，系统很容易把上一版的包又装一遍）
+    var packageURL: URL? {
+        let b = (build ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let t = Int(Date().timeIntervalSince1970)
+        return URL(string: "https://sign.yixsc.cn/update/ipa?v=\(b)&t=\(t)")
+    }
 }
 
 // MARK: - 发卡商城

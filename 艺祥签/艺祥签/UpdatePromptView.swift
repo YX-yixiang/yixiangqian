@@ -179,18 +179,40 @@ struct UpdatePromptView: View {
     }
 
     private func openInstall() {
-        guard let url = update.installURL else {
+        // 服务端放的是未签名包：直接拉 itms-services 清单，系统签名校验不过就静默丢弃，
+        // 表现就是「点了更新、装完还是旧版本」。这里改成先下载 IPA，再用本机选中证书重签后递系统安装。
+        guard let pkg = update.packageURL else {
             state.showToast(.init(text: "服务端未配置下载地址，请联系管理员", isError: true))
             return
         }
+        let cert = LocalCertStore.shared.items.first { $0.id == state.selectedCertId }
+            ?? LocalCertStore.shared.items.first
+        guard let cert else {
+            state.showToast(.init(text: "本机还没有可签名证书，先去证书页导入", isError: true))
+            return
+        }
+        guard !opening else { return }
         opening = true
-        UIApplication.shared.open(url, options: [:]) { ok in
-            opening = false
-            if !ok {
-                UIPasteboard.general.string = url.absoluteString
-                state.showToast(.init(text: "无法直接打开，已复制下载链接", isError: false))
+        Task {
+            defer { DispatchQueue.main.async { opening = false } }
+            do {
+                let (tmp, _) = try await URLSession.shared.download(from: pkg)
+                let ipa = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("update-\(update.build ?? "x").ipa")
+                try? FileManager.default.removeItem(at: ipa)
+                try FileManager.default.moveItem(at: tmp, to: ipa)
+                state.showToast(.init(text: "新版本已下载，正在用证书签名…", isError: false))
+                var opt = SignOptions()
+                opt.bundleId = "com.yxqsign.app"
+                opt.displayName = "艺祥签"
+                let r = try await LocalSigner.shared.sign(ipa: ipa, cert: cert, options: opt)
+                try? FileManager.default.removeItem(at: ipa)
+                state.showToast(.init(text: "签名完成，交给系统安装，别退出 App", isError: false))
+                DeviceInstaller.shared.install(ipa: r.ipa, bundleId: r.bundleId,
+                                               version: r.version, title: r.name) { _ in }
+            } catch {
+                state.showToast(.init(text: "更新失败：\(error.localizedDescription)", isError: true))
             }
-            state.postponeUpdate()
         }
     }
 }
