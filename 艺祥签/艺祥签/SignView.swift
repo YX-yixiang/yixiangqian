@@ -617,6 +617,8 @@ struct SignOptionsSheet: View {
     @State private var mainRPaths: [String] = []
     @State private var showInjectSettings = false
     @State private var showPluginPicker = false
+    @State private var expandInject = false
+    @State private var expandNative = false
 
     private var selectedCert: LocalCert? {
         if let certId, let c = certs.items.first(where: { $0.id == certId }) { return c }
@@ -1060,6 +1062,9 @@ struct SignOptionsSheet: View {
             emptyPluginBox(text: "还没有注入插件，点右上角 + 从插件库选择")
         } else {
             VStack(alignment: .leading, spacing: 8) {
+                collapseRow(title: "注入插件", count: opt.injectFiles.count + injectedDylibs.count,
+                            expanded: $expandInject)
+                if expandInject {
                 if !opt.injectFiles.isEmpty {
                     Text("手动注入")
                         .font(.system(size: 10.5, weight: .medium))
@@ -1090,8 +1095,30 @@ struct SignOptionsSheet: View {
                         }
                     }
                 }
+                }
             }
         }
+    }
+
+    /// 插件列表默认折叠，点一下再展开（包内插件几十个时不用滚半天）
+    private func collapseRow(title: String, count: Int, expanded: Binding<Bool>) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.15)) { expanded.wrappedValue.toggle() }
+        } label: {
+            HStack(spacing: 6) {
+                Text(title).font(.system(size: 11, weight: .medium)).foregroundColor(Brand.textSecond)
+                Text("\(count) 项").font(.system(size: 11)).foregroundColor(Brand.textMuted)
+                Spacer(minLength: 4)
+                Text(expanded.wrappedValue ? "收起" : "展开")
+                    .font(.system(size: 11, weight: .medium)).foregroundColor(Brand.cyan)
+                Image(systemName: expanded.wrappedValue ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 9, weight: .semibold)).foregroundColor(Brand.cyan)
+            }
+            .padding(.vertical, 6).padding(.horizontal, 10)
+            .background(Brand.cardLight)
+            .clipShape(RoundedRectangle(cornerRadius: 9))
+        }
+        .buttonStyle(.plain)
     }
 
     @ViewBuilder
@@ -1123,14 +1150,17 @@ struct SignOptionsSheet: View {
             }
         } else {
             VStack(spacing: 8) {
-                ForEach(nativePlugins) { item in
-                    pluginCard(title: item.name,
-                               chips: item.displayDependencies,
-                               fallback: nativeSubtitle(item),
-                               icon: item.kind == "Framework" ? "cube.box.fill" :
-                                     (item.kind == "扩展" ? "puzzlepiece.extension.fill" : "shippingbox.fill"),
-                               tint: Brand.green) {
-                        removeNativePlugin(item)
+                collapseRow(title: "包内插件", count: nativePlugins.count, expanded: $expandNative)
+                if expandNative {
+                    ForEach(nativePlugins) { item in
+                        pluginCard(title: item.name,
+                                   chips: item.displayDependencies,
+                                   fallback: nativeSubtitle(item),
+                                   icon: item.kind == "Framework" ? "cube.box.fill" :
+                                         (item.kind == "扩展" ? "puzzlepiece.extension.fill" : "shippingbox.fill"),
+                                   tint: Brand.green) {
+                            removeNativePlugin(item)
+                        }
                     }
                 }
                 Button {

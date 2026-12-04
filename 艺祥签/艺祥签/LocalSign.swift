@@ -800,6 +800,19 @@ final class LocalSigner {
         let unpack = work.appendingPathComponent("unpack")
 
         var bidText = options.bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 描述文件如果绑定了具体 App ID（不是通配），包的 Bundle ID 必须跟它一致，否则系统装完直接删
+        var provAppIdText = ""
+        if !prov.isEmpty, let prof = try? LocalCertStore.parseProvision(URL(fileURLWithPath: prov)) {
+            provAppIdText = prof.appId
+            if !prof.appId.isEmpty, !prof.appId.contains("*"),
+               let dot = prof.appId.firstIndex(of: ".") {
+                let bound = String(prof.appId[prof.appId.index(after: dot)...])
+                if !bound.isEmpty, bound != bidText {
+                    InstallLog.shared.add("描述文件绑定 AppID=\(bound)，包的 id 已跟随该值")
+                    bidText = bound
+                }
+            }
+        }
         if options.multiOpen && !bidText.isEmpty { bidText += ".duokai" }
         let bid = bidText
 
@@ -862,6 +875,25 @@ final class LocalSigner {
             guard yxq_zip(unpack.path, out.path, Int32(options.zipLevel)) == 0 else { throw LocalSignError.zip }
 
             let info = Self.readInfo(app)
+            // 产物结构检查：Payload 目录、_CodeSignature 有没有真的打进 zip
+            let entryRaw = yxq_zip_list(out.path)
+            let entries = entryRaw.split(separator: "\n")
+            let names = entries.prefix(3).map { line -> String in
+                let parts = line.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
+                return String(parts.first ?? "")
+            }
+            let hasCS = entryRaw.contains("_CodeSignature/CodeResources")
+            InstallLog.shared.add("产物检查：\(entries.count) 个条目 · 起始 \(names.joined(separator: " | ")) · CodeResources \(hasCS ? "在包里" : "不在包里")")
+            // 描述文件 App ID 必须和包的 bundle id 匹配，否则系统直接拒装
+            var provAppId = ""
+            if let prof = try? LocalCertStore.parseProvision(URL(fileURLWithPath: prov)) {
+                provAppId = prof.appId
+            }
+            if !provAppId.isEmpty {
+                let wildcard = provAppId.contains("*")
+                let matched = wildcard || provAppId.hasSuffix(info.bundleId)
+                InstallLog.shared.add("描述文件 AppID=\(provAppId) · 包 id=\(info.bundleId) \(matched ? "匹配" : "不匹配，系统会拒装")")
+            }
             iconBox.path = Self.exportIcon(app: app, destDir: signedDir, key: stamp)
             return LocalSignResult(ipa: out,
                                    bundleId: info.bundleId.isEmpty ? certBundle : info.bundleId,
