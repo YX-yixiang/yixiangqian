@@ -392,6 +392,10 @@ final class AppState: ObservableObject {
     @Published var isLoadingApps = false
     @Published var keyword = ""
     @Published var selectedCategory = "全部"
+    /// 全局选中的签名证书：签名页、文件安装、快速签名共用同一张，避免「设置里选了 A、装的时候偷偷用 B」
+    @Published var selectedCertId: String? = UserDefaults.standard.string(forKey: "yxq.selectedCertId") {
+        didSet { UserDefaults.standard.set(selectedCertId, forKey: "yxq.selectedCertId") }
+    }
 
     @Published var uploadingProgress: Double = 0
     @Published var currentTask: TaskItem?
@@ -1405,6 +1409,15 @@ final class PendingAppStore: ObservableObject {
                              iconPath: info.iconPath)
         items.insert(app, at: 0)
         persist()
+
+        // 导入 / 下载完就在后台解包成工作区，点签名时直接复用，不再现场解压
+        let wsURL = dest
+        let wsName = finalName
+        Task.detached(priority: .utility) {
+            if WorkspaceCache.prepare(wsURL) {
+                InstallLog.shared.add("已解包到工作区：\(wsName)")
+            }
+        }
     }
 
     /// 从软件源下载 ipa 再入队（同时登记到「下载任务」面板，支持进度 / 暂停 / 继续 / 后台）
@@ -1418,6 +1431,7 @@ final class PendingAppStore: ObservableObject {
     }
 
     func remove(_ app: PendingApp) {
+        WorkspaceCache.clear(url(for: app))
         try? FileManager.default.removeItem(at: url(for: app))
         items.removeAll { $0.id == app.id }
         persist()

@@ -765,6 +765,53 @@ struct BundlePlugin: Identifiable, Hashable {
     }
 }
 
+/// 解包工作区：导入 IPA / 下载 IPA 完成时就解包好放在这里，签名、改包都直接复用，
+/// 不再每次点签名才现场解压（轻松签、LC 都是这个工作区模型）。
+enum WorkspaceCache {
+    static var root: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("yxq-ws", isDirectory: true)
+    }
+
+    static func key(for ipa: URL) -> String {
+        let a = try? FileManager.default.attributesOfItem(atPath: ipa.path)
+        let size = (a?[.size] as? NSNumber)?.int64Value ?? 0
+        let ts = Int((a?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)
+        var h: UInt64 = 1469598103934665603
+        for b in "\(ipa.lastPathComponent)|\(size)|\(ts)".utf8 { h = (h ^ UInt64(b)) &* 1099511628211 }
+        return String(h, radix: 16)
+    }
+
+    /// 已经解好的工作区（Payload 在才算成功）
+    static func readyDir(for ipa: URL) -> URL? {
+        let d = root.appendingPathComponent(key(for: ipa))
+        return FileManager.default.fileExists(atPath: d.appendingPathComponent("Payload").path) ? d : nil
+    }
+
+    /// 解包成工作区，返回是否成功；空间不够或包结构异常会自行清理掉半成品
+    @discardableResult
+    static func prepare(_ ipa: URL) -> Bool {
+        if readyDir(for: ipa) != nil { return true }
+        let d = root.appendingPathComponent(key(for: ipa))
+        try? FileManager.default.removeItem(at: d)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        guard yxq_unzip(ipa.path, d.path) == 0 else {
+            try? FileManager.default.removeItem(at: d)
+            return false
+        }
+        let payload = d.appendingPathComponent("Payload")
+        let apps = (try? FileManager.default.contentsOfDirectory(at: payload, includingPropertiesForKeys: nil)) ?? []
+        guard apps.contains(where: { $0.pathExtension.lowercased() == "app" }) else {
+            try? FileManager.default.removeItem(at: d)
+            return false
+        }
+        return true
+    }
+
+    static func clear(_ ipa: URL) {
+        try? FileManager.default.removeItem(at: root.appendingPathComponent(key(for: ipa)))
+    }
+}
 final class LocalSigner {
     static let shared = LocalSigner()
 
@@ -797,7 +844,10 @@ final class LocalSigner {
         let work = fm.temporaryDirectory.appendingPathComponent("sign-\(UUID().uuidString)")
         try fm.createDirectory(at: work, withIntermediateDirectories: true)
         let log = work.appendingPathComponent("zsign.log")
-        let unpack = work.appendingPathComponent("unpack")
+        var unpack = work.appendingPathComponent("unpack")
+        // 导入 / 下载时已经解包过，直接复用工作区，签名阶段不再现场解压
+        let usingWorkspace = WorkspaceCache.readyDir(for: ipa)
+        if let ws = usingWorkspace { unpack = ws }
 
         var bidText = options.bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
         // 描述文件如果绑定了具体 App ID（不是通配），包的 Bundle ID 必须跟它一致，否则系统装完直接删
@@ -821,7 +871,11 @@ final class LocalSigner {
             _ = yxq_log_to(log.path)
             defer { try? FileManager.default.removeItem(at: work) }
 
-            guard yxq_unzip(ipa.path, unpack.path) == 0 else { throw LocalSignError.unzip }
+            if usingWorkspace == nil {
+                guard yxq_unzip(ipa.path, unpack.path) == 0 else { throw LocalSignError.unzip }
+            } else {
+                InstallLog.shared.add("复用导入 / 下载时的解包工作区，签名不再解压")
+            }
 
             let payload = unpack.appendingPathComponent("Payload")
             let apps = (try? FileManager.default.contentsOfDirectory(at: payload, includingPropertiesForKeys: nil, options: [])) ?? []
@@ -838,6 +892,7 @@ final class LocalSigner {
             if options.modifyOnly {
                 // 只改包、不重签
                 guard yxq_zip(unpack.path, out.path, Int32(options.zipLevel)) == 0 else { throw LocalSignError.zip }
+            if usingWorkspace != nil { WorkspaceCache.clear(ipa) }
                 let info = Self.readInfo(app)
                 iconBox.path = Self.exportIcon(app: app, destDir: signedDir, key: stamp)
                 return LocalSignResult(ipa: out,
@@ -873,6 +928,7 @@ final class LocalSigner {
             InstallLog.shared.add("签名自检：描述文件 \(provData.isEmpty ? "缺失" : "已写入 \(provData.count) 字节") · team \(team.isEmpty ? "无" : team)\(teamOK ? " 匹配" : " 不匹配") · CodeResources \(FileManager.default.fileExists(atPath: csFile.path) ? "已生成" : "缺失")")
 
             guard yxq_zip(unpack.path, out.path, Int32(options.zipLevel)) == 0 else { throw LocalSignError.zip }
+            if usingWorkspace != nil { WorkspaceCache.clear(ipa) }
 
             let info = Self.readInfo(app)
             // 产物结构检查：Payload 目录、_CodeSignature 有没有真的打进 zip

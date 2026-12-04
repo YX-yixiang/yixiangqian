@@ -351,7 +351,8 @@ struct SignView: View {
         // 3) Bundle ID 带 emoji / 中文（抖音改版包常见）也必须洗成合法字符。别的签名工具也是「先签再装」。
         let badBundleId = !bid.isEmpty && LocalSigner.sanitizeBundleId(bid) != bid
         if badBundleId { InstallLog.shared.add("Bundle ID 不合法（\(bid)），重签时会被洗成合法值") }
-        if let cert = LocalCertStore.shared.items.first {
+        let preferCert = state.selectedCertId.flatMap { id in LocalCertStore.shared.items.first { $0.id == id } }
+        if let cert = preferCert ?? LocalCertStore.shared.items.first {
             // 描述文件里的设备白名单必须包含本机 UDID，否则签得再干净系统也不会装
             var udidLine = "白名单 \(cert.deviceCount) 台"
             var mineMissing = false
@@ -622,6 +623,7 @@ struct SignOptionsSheet: View {
 
     private var selectedCert: LocalCert? {
         if let certId, let c = certs.items.first(where: { $0.id == certId }) { return c }
+        if let sid = state.selectedCertId, let c = certs.items.first(where: { $0.id == sid }) { return c }
         return certs.items.first
     }
 
@@ -901,7 +903,7 @@ struct SignOptionsSheet: View {
                         HStack(spacing: 10) {
                             Menu {
                                 ForEach(certs.items) { c in
-                                    Button("\(c.name)（\(c.teamId.isEmpty ? "无 TeamID" : c.teamId)）") { certId = c.id }
+                                    Button("\(c.name)（\(c.teamId.isEmpty ? "无 TeamID" : c.teamId)）") { certId = c.id; state.selectedCertId = c.id }
                                 }
                                 if let c = selectedCert {
                                     Divider()
