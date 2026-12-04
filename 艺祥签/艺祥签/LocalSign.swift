@@ -1866,6 +1866,7 @@ final class LocalSelfCheckTrust: NSObject, URLSessionDelegate {
 /// 现象就是系统安装器「无法连接」、而日志里一条请求都没有。这里 bind 是否成功当场可见。
 final class LoopbackHTTPServer {
     var manifestBody: ((_ host: String) -> Data)?
+    var pageHTML: (() -> Data)?
     var ipaURLProvider: (() -> URL?)?
     var onRequest: ((String) -> Void)?
 
@@ -1959,6 +1960,7 @@ final class LoopbackHTTPServer {
                     if errno == EINTR { continue }
                     break
                 }
+                InstallLog.shared.add("新连接接入 #\((self?.requestCount ?? 0) + 1)")
                 self?.serve(cfd)
             }
         }
@@ -2010,6 +2012,12 @@ final class LoopbackHTTPServer {
         }
         onRequest?("\(method) \(path) host=\(host)")
 
+        if path == "/" || path.hasPrefix("/?"), let page = pageHTML?() {
+            let h = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(page.count)\r\nConnection: close\r\n\r\n"
+            guard sendAll(cfd, Data(h.utf8)) else { return }
+            if method != "HEAD" { _ = sendAll(cfd, page) }
+            return
+        }
         if path.contains("app.plist"), let body = manifestBody?(host) {
             let h = "HTTP/1.1 200 OK\r\nContent-Type: text/xml; charset=utf-8\r\nContent-Length: \(body.count)\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
             guard sendAll(cfd, Data(h.utf8)) else { return }
@@ -2099,6 +2107,8 @@ final class LocalInstallServer {
     private var ipaURL: URL?
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
     private(set) var port: UInt16 = 0
+    /// 直连 itms 链接：安装页打不开时兜底
+    private(set) var directURL: URL?
     private var bundleId = "com.yxqsign.signed"
     private var version = "1.0"
     private var title = "应用"
@@ -2117,6 +2127,10 @@ final class LocalInstallServer {
                                      version: self.version, title: self.title)
         }
         server.ipaURLProvider = { [weak self] in self?.ipaURL }
+        server.pageHTML = { [weak self] in
+            guard let self else { return Data() }
+            return Self.makePage(host: "localhost", port: self.port, title: self.title)
+        }
         server.onRequest = { text in InstallLog.shared.add("收到请求 \(text)") }
 
         guard let p = server.start(from: 8710, to: 8790) else {
@@ -2126,17 +2140,45 @@ final class LocalInstallServer {
         port = p
         keepAlive()
         InstallAudioKeeper.shared.start()
-        let local = makeInstallURL(host: "localhost", port: p)
-        InstallLog.shared.add("本地服务端口 \(p)；安装地址=\(local?.absoluteString ?? "无")")
+        // 和嗨签一样：先开一个本机安装页（Safari 里点按钮），再让系统去装
+        let local = URL(string: "http://localhost:\(p)/")
+        directURL = makeInstallURL(host: "localhost", port: p)
+        InstallLog.shared.add("安装页=http://localhost:\(p)/ ；安装链接=\(directURL?.absoluteString ?? "无")")
         return (local, nil)
     }
 
     private func makeInstallURL(host: String, port: UInt16) -> URL? {
-        let manifestURL = "http://\(host):\(port)/app.plist"
+        // 嗨签就是这么拼的：url 参数不编码，原样交给系统
+        let plain = "itms-services://?action=download-manifest&url=http://\(host):\(port)/app.plist"
+        if let u = URL(string: plain) { return u }
         var allowed = CharacterSet.alphanumerics
         allowed.insert(charactersIn: "-._~")
+        let manifestURL = "http://\(host):\(port)/app.plist"
         let encoded = manifestURL.addingPercentEncoding(withAllowedCharacters: allowed) ?? manifestURL
         return URL(string: "itms-services://?action=download-manifest&url=\(encoded)")
+    }
+
+    /// 本机安装页：Safari 里点「安装」按钮，系统才会弹安装确认
+    private static func makePage(host: String, port: UInt16, title: String) -> Data {
+        let link = "itms-services://?action=download-manifest&url=http://\(host):\(port)/app.plist"
+        let html = """
+        <!DOCTYPE html><html><head><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+        <title>安装 \(title)</title>
+        <style>
+        body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;margin:0;padding:32px 20px;background:#0b0b0f;color:#f2f2f7;text-align:center}
+        h2{font-size:19px;margin:0 0 10px;font-weight:600}
+        p{color:#8e8e93;font-size:13px;line-height:1.75;margin:0}
+        a.btn{display:block;margin:28px auto 16px;max-width:320px;padding:15px 0;border-radius:14px;
+        background:#3b82f6;color:#fff;text-decoration:none;font-size:17px;font-weight:600}
+        </style></head><body>
+        <h2>准备安装 \(title)</h2>
+        <p>点下面的按钮，系统会问「是否安装」，选「安装」即可。<br>安装期间请不要退出本页。</p>
+        <a class="btn" href="\(link)">安装</a>
+        <p>装好后回到桌面查看进度</p>
+        </body></html>
+        """
+        return Data(html.utf8)
     }
 
     /// 本机 Wi-Fi 的 IPv4 地址（系统安装器能直接访问，不需要任何服务器）
@@ -2300,6 +2342,7 @@ final class DeviceInstaller {
                 var urls: [String] = []
                 if let local = links.local { urls.append(local.absoluteString) }
                 if let lan = links.lan { urls.append(lan.absoluteString) }
+                if let direct = LocalInstallServer.shared.directURL { urls.append(direct.absoluteString) }
                 LocalInstallServer.shared.selfCheck(host: "127.0.0.1") { ok in
                     InstallLog.shared.add("本机自检：\(ok ? "通" : "不通")")
                     if ok, !urls.isEmpty {
