@@ -254,6 +254,9 @@ func yxq_zip(_ baseDir: String, _ outIpa: String, _ level: Int32) -> Int32 {
     guard let fh = try? FileHandle(forWritingTo: URL(fileURLWithPath: outIpa)) else { return -2 }
 
     var offset: UInt64 = 0
+    // 合法 DOS 时间（2020-01-01 00:00），全 0 的时间戳有些解包器会当成坏包
+    let dosTime: UInt16 = 0
+    let dosDate: UInt16 = ((2020 - 1980) << 9) | (1 << 5) | 1
     var central = Data()
     var count: UInt64 = 0
 
@@ -265,11 +268,26 @@ func yxq_zip(_ baseDir: String, _ outIpa: String, _ level: Int32) -> Int32 {
     for item in items {
         let name = item.isDir ? item.rel + "/" : item.rel
         guard let nameData = name.data(using: .utf8), nameData.count < 0xFFFF else { continue }
+        // 名字里有中文 / emoji 时必须打 UTF-8 标志位（0x0800），否则系统按 CP437 解码，
+        // 解包后找不到 Payload/xxx.app，安装就静默失败
+        let utf8Flag: UInt16 = nameData.contains(where: { $0 >= 0x80 }) ? 0x0800 : 0
+        // 符号链接必须按链接本身存（Frameworks 里全是 Versions/Current 这种软链），
+        // 跟着链接走会把同一份二进制重复写好几遍，装的时候也认不出来。
+        let isLink = (try? item.url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink ?? false
+        let attrs = try? fm.attributesOfItem(atPath: item.url.path)
+        let perms = (attrs?[.posixPermissions] as? NSNumber)?.uint32Value ?? (item.isDir ? 0o755 : 0o644)
+        let mode: UInt32 = (isLink ? 0o120000 : (item.isDir ? 0o040000 : 0o100000)) | (perms & 0o777)
         var size: UInt64 = 0
         var crc: UInt32 = 0
-        if !item.isDir {
-            guard let attrs = try? fm.attributesOfItem(atPath: item.url.path),
-                  let n = (attrs[.size] as? NSNumber)?.uint64Value else { continue }
+        var linkTarget: Data?
+        if isLink {
+            let dest = (try? fm.destinationOfSymbolicLink(atPath: item.url.path)) ?? ""
+            let d = Data(dest.utf8)
+            linkTarget = d
+            size = UInt64(d.count)
+            crc = crc32(d)
+        } else if !item.isDir {
+            guard let n = (attrs?[.size] as? NSNumber)?.uint64Value else { continue }
             size = n
             crc = fileCRC32(item.url)
         }
@@ -282,8 +300,8 @@ func yxq_zip(_ baseDir: String, _ outIpa: String, _ level: Int32) -> Int32 {
             extraLocal.append(u64: size); extraLocal.append(u64: size)
         }
         var lh = Data([0x50, 0x4B, 0x03, 0x04])
-        lh.append(u16: big ? 45 : 20); lh.append(u16: 0); lh.append(u16: 0)
-        lh.append(u16: 0); lh.append(u16: 0x21)
+        lh.append(u16: big ? 45 : 20); lh.append(u16: utf8Flag); lh.append(u16: 0)
+        lh.append(u16: dosTime); lh.append(u16: dosDate)
         lh.append(u32: crc)
         lh.append(u32: big ? 0xFFFF_FFFF : UInt32(size))
         lh.append(u32: big ? 0xFFFF_FFFF : UInt32(size))
@@ -291,7 +309,9 @@ func yxq_zip(_ baseDir: String, _ outIpa: String, _ level: Int32) -> Int32 {
         lh.append(nameData); lh.append(extraLocal)
         write(lh)
 
-        if !item.isDir, let src = try? FileHandle(forReadingFrom: item.url) {
+        if let linkTarget {
+            write(linkTarget)
+        } else if !item.isDir, let src = try? FileHandle(forReadingFrom: item.url) {
             while true {
                 let chunk = src.readData(ofLength: 1 << 20)
                 if chunk.isEmpty { break }
@@ -306,14 +326,14 @@ func yxq_zip(_ baseDir: String, _ outIpa: String, _ level: Int32) -> Int32 {
             extraCentral.append(u64: size); extraCentral.append(u64: size); extraCentral.append(u64: localOffset)
         }
         var ch = Data([0x50, 0x4B, 0x01, 0x02])
-        ch.append(u16: 45); ch.append(u16: big ? 45 : 20); ch.append(u16: 0); ch.append(u16: 0)
-        ch.append(u16: 0); ch.append(u16: 0x21)
+        ch.append(u16: 0x031E); ch.append(u16: big ? 45 : 20); ch.append(u16: utf8Flag); ch.append(u16: 0)
+        ch.append(u16: dosTime); ch.append(u16: dosDate)
         ch.append(u32: crc)
         ch.append(u32: big ? 0xFFFF_FFFF : UInt32(size))
         ch.append(u32: big ? 0xFFFF_FFFF : UInt32(size))
         ch.append(u16: UInt16(nameData.count)); ch.append(u16: UInt16(extraCentral.count))
         ch.append(u16: 0); ch.append(u16: 0)
-        ch.append(u16: 0); ch.append(u16: 0); ch.append(u32: 0)
+        ch.append(u16: 0); ch.append(u16: 0); ch.append(u32: (mode << 16) | (item.isDir ? 0x10 : 0))
         ch.append(u32: big ? 0xFFFF_FFFF : UInt32(localOffset))
         ch.append(nameData); ch.append(extraCentral)
         central.append(ch)
