@@ -352,7 +352,24 @@ struct SignView: View {
         let badBundleId = !bid.isEmpty && LocalSigner.sanitizeBundleId(bid) != bid
         if badBundleId { InstallLog.shared.add("Bundle ID 不合法（\(bid)），重签时会被洗成合法值") }
         if let cert = LocalCertStore.shared.items.first {
-            InstallLog.shared.add("安装前重签：\(cert.name) · team \(cert.teamId) · 设备白名单 \(cert.allDevices == true ? "不限" : "\(cert.deviceCount) 台")")
+            // 描述文件里的设备白名单必须包含本机 UDID，否则签得再干净系统也不会装
+            var udidLine = "白名单 \(cert.deviceCount) 台"
+            var mineMissing = false
+            if let prof = try? LocalCertStore.parseProvision(URL(fileURLWithPath: cert.provResolved)) {
+                if prof.allDevices || prof.deviceList.isEmpty {
+                    udidLine = "企业证书，不限设备"
+                } else {
+                    let mine = state.currentUdid
+                    let has = !mine.isEmpty && prof.deviceList.contains { $0.caseInsensitiveCompare(mine) == .orderedSame }
+                    udidLine = "白名单 \(prof.deviceList.count) 台，本机\(has ? "在名单内" : "不在名单内")"
+                    mineMissing = !has
+                }
+            }
+            InstallLog.shared.add("安装前重签：\(cert.name) · team \(cert.teamId) · \(udidLine)")
+            if mineMissing {
+                InstallLog.shared.add("警告：这张证书的描述文件没有本机 UDID，系统会装完直接删图标，请换一张含本机 UDID 的 Ad Hoc / 开发证书")
+                state.showToast(.init(text: "这张证书没授权本机 UDID，装了也起不来，建议换证书", isError: true))
+            }
             state.showToast(.init(text: "正在用证书重签后安装，别退出 App…", isError: false))
             Task {
                 do {
