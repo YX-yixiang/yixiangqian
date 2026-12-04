@@ -852,14 +852,16 @@ final class LocalSigner {
         var bidText = options.bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
         // 描述文件如果绑定了具体 App ID（不是通配），包的 Bundle ID 必须跟它一致，否则系统装完直接删
         var provAppIdText = ""
+        // 不再把包的 Bundle ID 改成证书描述文件里的 AppID：轻松签、LC 都是保留原包 id 签的，
+        // 强行改名会让小红书、抖音都变成同一个 id，艺祥签自己也会变名字。这里只记录两者的关系，便于排查。
         if !prov.isEmpty, let prof = try? await LocalCertStore.parseProvision(URL(fileURLWithPath: prov)) {
             provAppIdText = prof.appId
-            if !prof.appId.isEmpty, !prof.appId.contains("*"),
-               let dot = prof.appId.firstIndex(of: ".") {
-                let bound = String(prof.appId[prof.appId.index(after: dot)...])
-                if !bound.isEmpty, bound != bidText {
-                    InstallLog.shared.add("描述文件绑定 AppID=\(bound)，包的 id 已跟随该值")
-                    bidText = bound
+            if !prof.appId.isEmpty {
+                let wildcard = prof.appId.contains("*")
+                let suffix = prof.appId.split(separator: ".").dropFirst().joined(separator: ".")
+                InstallLog.shared.add("描述文件 AppID=\(prof.appId)\(wildcard ? "（通配）" : "") · 包 id 保持原样")
+                if !wildcard, !suffix.isEmpty, !bidText.isEmpty, bidText != suffix {
+                    InstallLog.shared.add("注意：描述文件不是通配且绑定 \(suffix)，包 id 是 \(bidText)，系统可能会拒装")
                 }
             }
         }
