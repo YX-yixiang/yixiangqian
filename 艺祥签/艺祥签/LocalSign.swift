@@ -2080,23 +2080,30 @@ final class LoopbackHTTPServer {
         defer { close(fd) }
         _ = lseek(fd, off_t(start), SEEK_SET)
         var left = length
+        var sentTotal = 0
         var chunk = [UInt8](repeating: 0, count: 256 * 1024)
         while left > 0 {
             let want = min(left, chunk.count)
             let n = read(fd, &chunk, want)
             if n <= 0 { break }
             var sent = 0
+            var broken = false
             while sent < n {
                 let w = chunk.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Int in
                     send(cfd, raw.baseAddress!.advanced(by: sent), n - sent, 0)
                 }
-                if w <= 0 { left = 0; break }
+                if w <= 0 { broken = true; break }
                 sent += w
             }
-            if left == 0 { break }
+            sentTotal += sent
+            if broken { break }
             left -= n
         }
-        InstallLog.shared.add("IPA 发送结束，剩余 \(max(0, left)) 字节")
+        if left == 0 && sentTotal == length {
+            InstallLog.shared.add("IPA 发送完成：\(sentTotal)/\(length) 字节")
+        } else {
+            InstallLog.shared.add("IPA 发送中断：已发 \(sentTotal)/\(length) 字节（对端提前断开）")
+        }
     }
 }
 
@@ -2375,10 +2382,23 @@ final class DeviceInstaller {
         // 1) 先走系统安装服务（轻松签就是这条）：把 IPA 直接交给 installd，不开端口、不经过任何服务器。
         //    接口不存在或没有权限时不会抛异常（ObjC 层已用 @try 包住），失败再退回本地 OTA。
         DispatchQueue.global(qos: .userInitiated).async {
-            let appPath = Self.unpackAppPath(ipa)
-            InstallLog.shared.add("解压 .app：\(appPath ?? "失败")")
+            let ipaSize = (try? FileManager.default.attributesOfItem(atPath: ipa.path)[.size] as? Int) ?? 0
+            let free = Self.freeBytes()
+            InstallLog.shared.add("安装包 \(Self.sizeText(ipaSize))，可用空间 \(Self.sizeText(Int(free)))")
+            if ipaSize > 0, free > 0, free < Int64(ipaSize) * 2 {
+                InstallLog.shared.add("空间偏紧：装这个包最好留出两倍以上空间，否则安装完会被系统回收")
+            }
+            // 大包不再多解压一份（1GB 的包解压再吃一倍空间，很容易把安装挤失败），直接走清单 + 本机回环
+            var appPath: String?
+            if ipaSize < 600 * 1024 * 1024 {
+                appPath = Self.unpackAppPath(ipa)
+                InstallLog.shared.add("解压 .app：\(appPath ?? "失败")")
+            } else {
+                InstallLog.shared.add("大包跳过解压，直接走清单安装")
+            }
+            defer { if let appPath { Self.removeUnpacked(appPath) } }
             var sysErr: NSString?
-            let handed = YXQSystemInstall(ipa.path, appPath, &sysErr)
+            let handed = appPath != nil ? YXQSystemInstall(ipa.path, appPath, &sysErr) : false
             InstallLog.shared.add("系统安装服务：\(handed ? "已接受" : "失败") \(handed ? "" : (sysErr as String? ?? ""))")
             if handed {
                 DispatchQueue.main.async {
@@ -2392,7 +2412,13 @@ final class DeviceInstaller {
 
             // 2) 退回本机临时 HTTP 服务（回环 + itms-services，轻松签就是这条）
             //    manifest 里的 Bundle ID / 版本必须和 ipa 里的一致，否则下载完装不上
-            let meta = Self.appMeta(appPath)
+            var meta = Self.appMeta(appPath)
+            if meta.bundleId == nil || meta.version == nil {
+                let info = LocalSigner.bundleInfo(ipa)
+                if meta.bundleId == nil, !info.bundleId.isEmpty { meta.bundleId = info.bundleId }
+                if meta.version == nil, !info.version.isEmpty { meta.version = info.version }
+                if meta.name == nil, !info.name.isEmpty { meta.name = info.name }
+            }
             InstallLog.shared.add("应用信息：\(meta.bundleId ?? "?") \(meta.version ?? "?") \(meta.name ?? "?")")
             DispatchQueue.main.async {
                 _ = LocalInstallServer.shared.installLinks(ipa: ipa,
@@ -2411,6 +2437,27 @@ final class DeviceInstaller {
         }
     }
 
+    /// 剩余可用空间（系统建议值），安装大包前用来提示
+    private static func freeBytes() -> Int64 {
+        let url = FileManager.default.temporaryDirectory
+        let v = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        return v?.volumeAvailableCapacityForImportantUsage ?? 0
+    }
+
+    private static func sizeText(_ bytes: Int) -> String {
+        let b = Double(max(0, bytes))
+        if b >= 1024 * 1024 * 1024 { return String(format: "%.2f GB", b / 1024 / 1024 / 1024) }
+        if b >= 1024 * 1024 { return String(format: "%.1f MB", b / 1024 / 1024) }
+        return String(format: "%.0f KB", b / 1024)
+    }
+
+    /// 装完把临时解压目录删掉，1GB 级的包不解压腾出空间
+    private static func removeUnpacked(_ appPath: String) {
+        let dir = ((appPath as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
+        guard dir.contains("yxq-install-") else { return }
+        try? FileManager.default.removeItem(atPath: dir)
+    }
+
     /// 从解压出来的 .app 读真实 Bundle ID / 版本 / 名称，manifest 元数据必须和包内一致
     private static func appMeta(_ appPath: String?) -> (bundleId: String?, version: String?, name: String?) {
         guard let appPath else { return (nil, nil, nil) }
@@ -2426,8 +2473,7 @@ final class DeviceInstaller {
         return (bid, ver, name)
     }
 
-    /// 把签好的 ipa 解压到临时目录，取出 Payload/xxx.app —— 系统安装服务也能直接吃 .app 目录
-    private static func unpackAppPath(_ ipa: URL) -> String? {        let dir = FileManager.default.temporaryDirectory
+    /// 把签好的 ipa 解压到临时目录，取出 Payload/xxx.app —— 系统安装服务也能直接吃 .app 目录    private static func unpackAppPath(_ ipa: URL) -> String? {        let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("yxq-install-\(UUID().uuidString.prefix(8))")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         guard yxq_unzip(ipa.path, dir.path) == 0 else { return nil }

@@ -579,6 +579,7 @@ struct SignOptionsSheet: View {
     @State private var nativeError: String?
     @State private var mainRPaths: [String] = []
     @State private var showInjectSettings = false
+    @State private var showPluginPicker = false
 
     private var selectedCert: LocalCert? {
         if let certId, let c = certs.items.first(where: { $0.id == certId }) { return c }
@@ -753,12 +754,33 @@ struct SignOptionsSheet: View {
                 rowDivider
 
                 fieldRow(label: "AppID") {
-                    TextField(app.bundleId.isEmpty ? "不改则留空" : app.bundleId, text: $opt.bundleId)
-                        .multilineTextAlignment(.trailing)
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundColor(Brand.textPrimary)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                    HStack(spacing: 6) {
+                        TextField("com.yxqsign.app", text: $opt.bundleId)
+                            .multilineTextAlignment(.trailing)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundColor(Brand.textPrimary)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                            .submitLabel(.done)
+                        if !opt.bundleId.isEmpty && opt.bundleId != app.bundleId {
+                            Button {
+                                opt.bundleId = app.bundleId
+                            } label: {
+                                Text("还原")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(Brand.cyan)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                if !opt.bundleId.isEmpty && !opt.bundleId.contains(".") {
+                    Text("AppID 至少要带一个点，例如 com.yxqsign.app")
+                        .font(.system(size: 11))
+                        .foregroundColor(Brand.orange)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.bottom, 8)
                 }
                 rowDivider
 
@@ -924,7 +946,7 @@ struct SignOptionsSheet: View {
                     .disabled(scanningNative)
                     Button {
                         pluginTab = 0
-                        addPlugins()
+                        showPluginPicker = true
                     } label: {
                         Image(systemName: "plus")
                             .font(.system(size: 17, weight: .semibold))
@@ -976,6 +998,8 @@ struct SignOptionsSheet: View {
         .onAppear {
             // 进签名页先自动读一次包内插件；dylib 会进「注入」，framework 进「原生」
             loadNativePlugins(force: true)
+            // AppID 默认填当前值，可随意改，改错了点「还原」
+            if opt.bundleId.isEmpty { opt.bundleId = app.bundleId }
         }
         .onChange(of: pluginTab) { tab in
             if tab == 1 { loadNativePlugins() }
@@ -983,12 +1007,20 @@ struct SignOptionsSheet: View {
         .sheet(isPresented: $showInjectSettings) {
             InjectSettingsSheet(opt: $opt)
         }
+        .sheet(isPresented: $showPluginPicker) {
+            PluginPickerSheet(onPick: { items in
+                pluginTab = 0
+                injectPlugins(items)
+            }, onImportFile: {
+                addPlugins()
+            })
+        }
     }
 
     @ViewBuilder
     private var injectList: some View {
         if opt.injectFiles.isEmpty && injectedDylibs.isEmpty {
-            emptyPluginBox(text: "还没有注入插件，点右上角 + 添加 dylib / framework")
+            emptyPluginBox(text: "还没有注入插件，点右上角 + 从插件库选择")
         } else {
             VStack(alignment: .leading, spacing: 8) {
                 if !opt.injectFiles.isEmpty {
@@ -1428,10 +1460,23 @@ struct SignOptionsSheet: View {
         }
     }
 
-    /// 选文件加入注入列表：dylib / framework 直接加，deb / zip 先解包再挑 dylib
+    /// 从手机文件里选插件（备用入口）：dylib / framework 直接加，deb / zip 先解包再挑 dylib
     private func addPlugins() {
         FilePickerCoordinator.present([.item]) { url in
             guard let url else { return }
+            stagePlugin(url)
+        }
+    }
+
+    /// 插件库里勾选的插件，直接进注入列表，不弹系统文件选择器
+    private func injectPlugins(_ items: [PluginFile]) {
+        for p in items {
+            stagePlugin(PluginStore.shared.dir.appendingPathComponent(p.fileName))
+        }
+    }
+
+    /// 单个插件落地：dylib / framework 直接用，deb / zip 解开后挑 dylib
+    private func stagePlugin(_ url: URL) {
             let ext = url.pathExtension.lowercased()
             guard ext == "dylib" || ext == "framework" || ext == "deb" || ext == "zip" else {
                 state.showToast(.init(text: "支持 dylib / framework / deb / zip", isError: true))
@@ -1469,7 +1514,6 @@ struct SignOptionsSheet: View {
             try? FileManager.default.removeItem(at: dst)
             try? FileManager.default.copyItem(at: url, to: dst)
             if !opt.injectFiles.contains(dst.path) { opt.injectFiles.append(dst.path) }
-        }
     }
 
     private func install(_ r: LocalSignResult) {
@@ -1808,3 +1852,118 @@ struct InjectSettingsSheet: View {
 }
 
 
+
+// MARK: - 插件选择弹窗（点 + 号直接从这里挑，不调系统文件选择器）
+
+private struct PluginPickerSheet: View {
+    @ObservedObject private var store = PluginStore.shared
+    let onPick: ([PluginFile]) -> Void
+    let onImportFile: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var selected: Set<String> = []
+
+    var body: some View {
+        NavigationView {
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("从插件库里选，勾中的插件会跟着签名一起注入。")
+                        .font(.system(size: 12))
+                        .foregroundColor(Brand.textSecond)
+
+                    if store.items.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "puzzlepiece.extension")
+                                .font(.system(size: 26)).foregroundColor(Brand.textMuted)
+                            Text("插件库还是空的")
+                                .font(.system(size: 13, weight: .medium)).foregroundColor(Brand.textPrimary)
+                            Text("先去「工具 → 插件库」下载，或点下面的「从手机文件导入」。")
+                                .font(.system(size: 11.5)).foregroundColor(Brand.textMuted)
+                                .multilineTextAlignment(.center)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 26)
+                    } else {
+                        ForEach(store.items) { p in
+                            pluginRow(p)
+                        }
+                    }
+
+                    Button {
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { onImportFile() }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "folder.badge.plus").font(.system(size: 14, weight: .medium))
+                            Text("从手机文件导入…").font(.system(size: 13))
+                            Spacer()
+                        }
+                        .foregroundColor(Brand.textSecond)
+                        .padding(.vertical, 12).padding(.horizontal, 12)
+                        .background(Brand.card)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(16)
+            }
+            .background(Brand.background.ignoresSafeArea())
+            .navigationTitle("选择插件")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(selected.isEmpty ? "加入" : "加入 \(selected.count)") {
+                        let picked = store.items.filter { selected.contains($0.id) }
+                        dismiss()
+                        onPick(picked)
+                    }
+                    .disabled(selected.isEmpty)
+                }
+            }
+        }
+    }
+
+    private func pluginRow(_ p: PluginFile) -> some View {
+        let low = p.fileName.lowercased()
+        let isArchive = low.hasSuffix("zip") || low.hasSuffix("deb")
+        let on = selected.contains(p.id)
+        return Button {
+            if on { selected.remove(p.id) } else { selected.insert(p.id) }
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: isArchive ? "shippingbox.fill" : "syringe.fill")
+                    .font(.system(size: 14))
+                    .foregroundColor(Brand.green)
+                    .frame(width: 26, height: 26)
+                    .background(Brand.cardLight)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(p.name)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(Brand.textPrimary)
+                        .lineLimit(1)
+                    Text("\(sizeText(p.size)) · \(p.addedAt)")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(Brand.textMuted)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 6)
+                Image(systemName: on ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 18))
+                    .foregroundColor(on ? Brand.green : Brand.textMuted)
+            }
+            .padding(.vertical, 10).padding(.horizontal, 12)
+            .background(Brand.card)
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func sizeText(_ bytes: Int) -> String {
+        let b = Double(bytes)
+        if b >= 1024 * 1024 { return String(format: "%.1f MB", b / 1024 / 1024) }
+        return String(format: "%.0f KB", max(1, b / 1024))
+    }
+}
