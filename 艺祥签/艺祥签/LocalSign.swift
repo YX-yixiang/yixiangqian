@@ -1593,16 +1593,11 @@ final class LocalSigner {
     /// 打包成 IPA。先用 zsign 自带的 minizip（deflate，标准 zip，系统认），
     /// 失败再退回 Swift 流式 stored 打包。打完都校验一遍条目数，坏包不往外递。
     static func pack(_ dir: URL, _ out: URL, level: Int32) -> Bool {
-        if yxq_zip(dir.path, out.path, level) == 0, !yxq_zip_list(out.path).isEmpty {
-            InstallLog.shared.add("打包：minizip（deflate）")
-            return true
-        }
-        try? FileManager.default.removeItem(at: out)
         if yxq_zip_stream(dir.path, out.path, level) == 0, !yxq_zip_list(out.path).isEmpty {
             InstallLog.shared.add("打包：流式 stored")
             return true
         }
-        InstallLog.shared.add("打包失败：两种打包器都没打出来")
+        InstallLog.shared.add("打包失败：条目校验没过，不递系统")
         return false
     }
     static func readInfo(_ app: URL) -> (bundleId: String, version: String, name: String) {

@@ -240,25 +240,24 @@ func yxq_zip_stream(_ baseDir: String, _ outIpa: String, _ level: Int32) -> Int3
     _ = level
     let fm = FileManager.default
     let base = URL(fileURLWithPath: baseDir, isDirectory: true)
-    guard let en = fm.enumerator(at: base, includingPropertiesForKeys: [.isDirectoryKey]) else { return -1 }
+    guard let en = fm.enumerator(at: base, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else { return -1 }
     var items: [(rel: String, url: URL, isDir: Bool)] = []
     while let url = en.nextObject() as? URL {
-        let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
         let rel = url.path.replacingOccurrences(of: base.path + "/", with: "")
         if rel.isEmpty { continue }
+        let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
         items.append((rel, url, isDir))
     }
     items.sort { $0.rel < $1.rel }
+    if items.isEmpty { return -3 }
 
     fm.createFile(atPath: outIpa, contents: nil, attributes: nil)
     guard let fh = try? FileHandle(forWritingTo: URL(fileURLWithPath: outIpa)) else { return -2 }
 
     var offset: UInt64 = 0
-    // 合法 DOS 时间（2020-01-01 00:00），全 0 的时间戳有些解包器会当成坏包
-    let dosTime: UInt16 = 0
-    let dosDate: UInt16 = ((2020 - 1980) << 9) | (1 << 5) | 1
     var central = Data()
     var count: UInt64 = 0
+    var failed = false
 
     func write(_ data: Data) {
         fh.write(data)
@@ -266,20 +265,20 @@ func yxq_zip_stream(_ baseDir: String, _ outIpa: String, _ level: Int32) -> Int3
     }
 
     for item in items {
+        if failed { return -4 }
         let name = item.isDir ? item.rel + "/" : item.rel
         guard let nameData = name.data(using: .utf8), nameData.count < 0xFFFF else { continue }
-        // 名字里有中文 / emoji 时必须打 UTF-8 标志位（0x0800），否则系统按 CP437 解码，
-        // 解包后找不到 Payload/xxx.app，安装就静默失败
-        let utf8Flag: UInt16 = nameData.contains(where: { $0 >= 0x80 }) ? 0x0800 : 0
-        // 符号链接必须按链接本身存（Frameworks 里全是 Versions/Current 这种软链），
-        // 跟着链接走会把同一份二进制重复写好几遍，装的时候也认不出来。
+        // 中文 / emoji 名一定要打 UTF-8 标志位，不然系统按 CP437 解码，解包找不到 Payload/xxx.app
+        let flag: UInt16 = nameData.contains(where: { $0 >= 0x80 }) ? 0x0800 : 0
         let isLink = (try? item.url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink ?? false
         let attrs = try? fm.attributesOfItem(atPath: item.url.path)
         let perms = (attrs?[.posixPermissions] as? NSNumber)?.uint32Value ?? (item.isDir ? 0o755 : 0o644)
         let mode: UInt32 = (isLink ? 0o120000 : (item.isDir ? 0o040000 : 0o100000)) | (perms & 0o777)
+
         var size: UInt64 = 0
         var crc: UInt32 = 0
         var linkTarget: Data?
+        var src: FileHandle?
         if isLink {
             let dest = (try? fm.destinationOfSymbolicLink(atPath: item.url.path)) ?? ""
             let d = Data(dest.utf8)
@@ -287,21 +286,25 @@ func yxq_zip_stream(_ baseDir: String, _ outIpa: String, _ level: Int32) -> Int3
             size = UInt64(d.count)
             crc = crc32(d)
         } else if !item.isDir {
-            guard let n = (attrs?[.size] as? NSNumber)?.uint64Value else { continue }
-            size = n
-            crc = fileCRC32(item.url)
+            // 先确认文件真的能打开再写头，打不开就整条跳过，避免「写了头没写数据」把整包搞坏
+            guard let h = try? FileHandle(forReadingFrom: item.url) else { continue }
+            src = h
+            size = UInt64(((try? h.seekToEnd()) ?? 0))
+            try? h.seek(toOffset: 0)
+            crc = crc32(handle: h)
+            try? h.seek(toOffset: 0)
         }
+
         let localOffset = offset
         let big = size > 0xFFFF_FFFE || localOffset > 0xFFFF_FFFE
-
         var extraLocal = Data()
         if big {
             extraLocal.append(u16: 0x0001); extraLocal.append(u16: 16)
             extraLocal.append(u64: size); extraLocal.append(u64: size)
         }
         var lh = Data([0x50, 0x4B, 0x03, 0x04])
-        lh.append(u16: big ? 45 : 20); lh.append(u16: utf8Flag); lh.append(u16: 0)
-        lh.append(u16: dosTime); lh.append(u16: dosDate)
+        lh.append(u16: big ? 45 : 20); lh.append(u16: flag); lh.append(u16: 0)
+        lh.append(u16: 0); lh.append(u16: 0x21)
         lh.append(u32: crc)
         lh.append(u32: big ? 0xFFFF_FFFF : UInt32(size))
         lh.append(u32: big ? 0xFFFF_FFFF : UInt32(size))
@@ -311,7 +314,7 @@ func yxq_zip_stream(_ baseDir: String, _ outIpa: String, _ level: Int32) -> Int3
 
         if let linkTarget {
             write(linkTarget)
-        } else if !item.isDir, let src = try? FileHandle(forReadingFrom: item.url) {
+        } else if let src {
             while true {
                 let chunk = src.readData(ofLength: 1 << 20)
                 if chunk.isEmpty { break }
@@ -326,8 +329,8 @@ func yxq_zip_stream(_ baseDir: String, _ outIpa: String, _ level: Int32) -> Int3
             extraCentral.append(u64: size); extraCentral.append(u64: size); extraCentral.append(u64: localOffset)
         }
         var ch = Data([0x50, 0x4B, 0x01, 0x02])
-        ch.append(u16: 0x031E); ch.append(u16: big ? 45 : 20); ch.append(u16: utf8Flag); ch.append(u16: 0)
-        ch.append(u16: dosTime); ch.append(u16: dosDate)
+        ch.append(u16: 0x031E); ch.append(u16: big ? 45 : 20); ch.append(u16: flag); ch.append(u16: 0)
+        ch.append(u16: 0); ch.append(u16: 0x21)
         ch.append(u32: crc)
         ch.append(u32: big ? 0xFFFF_FFFF : UInt32(size))
         ch.append(u32: big ? 0xFFFF_FFFF : UInt32(size))
@@ -347,10 +350,10 @@ func yxq_zip_stream(_ baseDir: String, _ outIpa: String, _ level: Int32) -> Int3
 
     var eocd = Data([0x50, 0x4B, 0x05, 0x06])
     eocd.append(u16: 0); eocd.append(u16: 0)
-    eocd.append(u16: needZ64 ? 0xFFFF : UInt16(count))
-    eocd.append(u16: needZ64 ? 0xFFFF : UInt16(count))
-    eocd.append(u32: needZ64 ? 0xFFFF_FFFF : UInt32(cdSize))
-    eocd.append(u32: needZ64 ? 0xFFFF_FFFF : UInt32(cdOffset))
+    eocd.append(u16: needZ64 ? 0xFFFF : UInt16(truncatingIfNeeded: count))
+    eocd.append(u16: needZ64 ? 0xFFFF : UInt16(truncatingIfNeeded: count))
+    eocd.append(u32: needZ64 ? 0xFFFF_FFFF : UInt32(truncatingIfNeeded: cdSize))
+    eocd.append(u32: needZ64 ? 0xFFFF_FFFF : UInt32(truncatingIfNeeded: cdOffset))
     eocd.append(u16: 0)
 
     if needZ64 {
@@ -371,6 +374,18 @@ func yxq_zip_stream(_ baseDir: String, _ outIpa: String, _ level: Int32) -> Int3
     return count > 0 ? 0 : -3
 }
 
+/// 分块算 CRC（不整文件进内存）
+private func crc32(handle: FileHandle) -> UInt32 {
+    var crc: UInt32 = 0xFFFF_FFFF
+    while true {
+        let d = handle.readData(ofLength: 1 << 20)
+        if d.isEmpty { break }
+        d.withUnsafeBytes { raw in
+            for b in raw { crc = yxqCRCTable[Int((crc ^ UInt32(b)) & 0xFF)] ^ (crc >> 8) }
+        }
+    }
+    return crc ^ 0xFFFF_FFFF
+}
 private let yxqCRCTable: [UInt32] = {
     var table = [UInt32](repeating: 0, count: 256)
     for i in 0..<256 {
