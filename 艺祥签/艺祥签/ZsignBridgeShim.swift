@@ -20,6 +20,10 @@ private extension Data {
         let d = self[index(startIndex, offsetBy: offset + 3)]
         return UInt32(a) | (UInt32(b) << 8) | (UInt32(c) << 16) | (UInt32(d) << 24)
     }
+    func u64(_ offset: Int) -> UInt64 {
+        guard offset + 8 <= count else { return 0 }
+        return UInt64(u32(offset)) | (UInt64(u32(offset + 4)) << 32)
+    }
     func slice(_ offset: Int, _ length: Int) -> Data {
         guard offset >= 0, length >= 0, offset + length <= count else { return Data() }
         return subdata(in: offset..<(offset + length))
@@ -92,6 +96,70 @@ private func shouldExtractForScan(_ name: String, _ uncompSize: Int, exeName: St
     return false
 }
 
+/// 读 ZIP 中央目录（含 zip64）。打包校验 / 解包 / 列表共用同一份解析，避免两边口径不一致。
+private func yxq_read_central(_ fh: FileHandle) -> (cd: Data, count: Int)? {
+    let total = Int((try? fh.seekToEnd()) ?? 0)
+    guard total > 22 else { return nil }
+    let tailLen = min(66_000, total)
+    try? fh.seek(toOffset: UInt64(total - tailLen))
+    let tail = (try? fh.read(upToCount: tailLen)) ?? Data()
+    var eocd = -1
+    if tail.count >= 22 {
+        var i = tail.count - 22
+        while i >= 0 {
+            if tail.u32(i) == 0x0605_4B50 { eocd = i; break }
+            i -= 1
+        }
+    }
+    guard eocd >= 0 else { return nil }
+    var count = Int(tail.u16(eocd + 10))
+    var cdOffset = Int(tail.u32(eocd + 16))
+    var cdSize = Int(tail.u32(eocd + 12))
+    // zip64：EOCD 里这些字段是 0xFFFF / 0xFFFFFFFF 时，真值在 zip64 EOCD 记录里
+    if count == 0xFFFF || cdOffset == 0xFFFF_FFFF || cdSize == 0xFFFF_FFFF {
+        let locPos = eocd - 20
+        if locPos >= 0, tail.u32(locPos) == 0x0706_4B50 {
+            let z64Off = Int(tail.u64(locPos + 8))
+            try? fh.seek(toOffset: UInt64(z64Off))
+            if let z = try? fh.read(upToCount: 56), z.count >= 56, z.u32(0) == 0x0606_4B50 {
+                count = Int(z.u64(32))
+                cdSize = Int(z.u64(40))
+                cdOffset = Int(z.u64(48))
+            }
+        }
+    }
+    guard cdOffset >= 0, cdSize > 0 else { return nil }
+    try? fh.seek(toOffset: UInt64(cdOffset))
+    let cd = (try? fh.read(upToCount: cdSize)) ?? Data()
+    guard cd.count >= 46 else { return nil }
+    return (cd, count)
+}
+
+/// 条目真实尺寸 / 压缩尺寸 / 本地头偏移。zip64 时中央目录里写 0xFFFFFFFF，真值在 extra 的 0x0001 字段。
+private func yxq_entry_fields(_ cd: Data, _ pos: Int, _ nameLen: Int, _ extraLen: Int) -> (size: Int, comp: Int, offset: Int) {
+    var size = Int(cd.u32(pos + 24))
+    var comp = Int(cd.u32(pos + 20))
+    var off = Int(cd.u32(pos + 42))
+    if size == 0xFFFF_FFFF || comp == 0xFFFF_FFFF || off == 0xFFFF_FFFF {
+        let ex = cd.slice(pos + 46 + nameLen, extraLen)
+        var p = 0
+        while p + 4 <= ex.count {
+            let tag = Int(ex.u16(p))
+            let len = Int(ex.u16(p + 2))
+            if tag == 0x0001 {
+                var q = p + 4
+                let end = min(p + 4 + len, ex.count)
+                if size == 0xFFFF_FFFF, q + 8 <= end { size = Int(ex.u64(q)); q += 8 }
+                if comp == 0xFFFF_FFFF, q + 8 <= end { comp = Int(ex.u64(q)); q += 8 }
+                if off == 0xFFFF_FFFF, q + 8 <= end { off = Int(ex.u64(q)); q += 8 }
+                break
+            }
+            p += 4 + len
+        }
+    }
+    return (size, comp, off)
+}
+
 private func yxq_unzip_impl(_ zipPath: String, _ destDir: String, scanOnly: Bool, exeName: String, metaOnly: Bool = false) -> Int32 {
     let fm = FileManager.default
     let dest = URL(fileURLWithPath: destDir, isDirectory: true)
@@ -99,41 +167,21 @@ private func yxq_unzip_impl(_ zipPath: String, _ destDir: String, scanOnly: Bool
         try fm.createDirectory(at: dest, withIntermediateDirectories: true)
         guard let fh = try? FileHandle(forReadingFrom: URL(fileURLWithPath: zipPath)) else { return -1 }
         defer { try? fh.close() }
-        let total = Int((try? fh.seekToEnd()) ?? 0)
-        guard total > 22 else { return -2 }
-
-        // 找 EOCD
-        let tailLen = min(66_000, total)
-        try fh.seek(toOffset: UInt64(total - tailLen))
-        let tail = (try? fh.read(upToCount: tailLen)) ?? Data()
-        var eocd = -1
-        if tail.count >= 22 {
-            var i = tail.count - 22
-            while i >= 0 {
-                if tail.u32(i) == 0x0605_4B50 { eocd = i; break }
-                i -= 1
-            }
-        }
-        guard eocd >= 0 else { return -3 }
-        let cdCount = Int(tail.u16(eocd + 10))
-        let cdOffset = Int(tail.u32(eocd + 16))
-        let cdSize = Int(tail.u32(eocd + 12))
-        guard cdOffset >= 0, cdSize > 0 else { return -4 }
-
-        try fh.seek(toOffset: UInt64(cdOffset))
-        let cd = (try? fh.read(upToCount: cdSize)) ?? Data()
-        guard cd.count >= 46 else { return -5 }
+        guard let central = yxq_read_central(fh) else { return -3 }
+        let cd = central.cd
+        let cdCount = central.count
 
         var pos = 0
         for _ in 0..<max(0, cdCount) {
             guard pos + 46 <= cd.count, cd.u32(pos) == 0x0201_4B50 else { break }
             let method = cd.u16(pos + 10)
-            let compSize = Int(cd.u32(pos + 20))
-            let uncompSize = Int(cd.u32(pos + 24))
             let nameLen = Int(cd.u16(pos + 28))
             let extraLen = Int(cd.u16(pos + 30))
             let commentLen = Int(cd.u16(pos + 32))
-            let localOffset = Int(cd.u32(pos + 42))
+            let fields = yxq_entry_fields(cd, pos, nameLen, extraLen)
+            let compSize = fields.comp
+            let uncompSize = fields.size
+            let localOffset = fields.offset
             let nameData = cd.slice(pos + 46, nameLen)
             guard let rawName = String(data: nameData, encoding: .utf8) else { pos += 46 + nameLen + extraLen + commentLen; continue }
             let name = rawName.replacingOccurrences(of: "\\", with: "/")
@@ -190,41 +238,23 @@ private func yxq_unzip_impl(_ zipPath: String, _ destDir: String, scanOnly: Bool
 func yxq_zip_list(_ zipPath: String) -> String {
     guard let fh = try? FileHandle(forReadingFrom: URL(fileURLWithPath: zipPath)) else { return "" }
     defer { try? fh.close() }
-    let total = Int((try? fh.seekToEnd()) ?? 0)
-    guard total > 22 else { return "" }
-    let tailLen = min(66_000, total)
-    try? fh.seek(toOffset: UInt64(total - tailLen))
-    let tail = (try? fh.read(upToCount: tailLen)) ?? Data()
-    var eocd = -1
-    if tail.count >= 22 {
-        var i = tail.count - 22
-        while i >= 0 {
-            if tail.u32(i) == 0x0605_4B50 { eocd = i; break }
-            i -= 1
-        }
-    }
-    guard eocd >= 0 else { return "" }
-    let cdCount = Int(tail.u16(eocd + 10))
-    let cdOffset = Int(tail.u32(eocd + 16))
-    let cdSize = Int(tail.u32(eocd + 12))
-    guard cdOffset >= 0, cdSize > 0 else { return "" }
-    try? fh.seek(toOffset: UInt64(cdOffset))
-    let cd = (try? fh.read(upToCount: cdSize)) ?? Data()
-    guard cd.count >= 46 else { return "" }
+    guard let central = yxq_read_central(fh) else { return "" }
+    let cd = central.cd
+    let cdCount = central.count
 
     var lines: [String] = []
     var pos = 0
     for _ in 0..<max(0, cdCount) {
         guard pos + 46 <= cd.count, cd.u32(pos) == 0x0201_4B50 else { break }
-        let uncompSize = Int(cd.u32(pos + 24))
         let nameLen = Int(cd.u16(pos + 28))
         let extraLen = Int(cd.u16(pos + 30))
         let commentLen = Int(cd.u16(pos + 32))
+        let realSize = yxq_entry_fields(cd, pos, nameLen, extraLen).size
         let nameData = cd.slice(pos + 46, nameLen)
         if let rawName = String(data: nameData, encoding: .utf8) {
             let name = rawName.replacingOccurrences(of: "\\", with: "/")
             if !name.hasPrefix("/"), !name.contains("../") {
-                lines.append("\(name)\t\(uncompSize)")
+                lines.append("\(name)\t\(realSize)")
             }
         }
         pos += 46 + nameLen + extraLen + commentLen
@@ -335,10 +365,16 @@ func yxq_zip_stream(_ baseDir: String, _ outIpa: String, _ level: Int32) -> Int3
         ch.append(u32: big ? 0xFFFF_FFFF : UInt32(size))
         ch.append(u32: big ? 0xFFFF_FFFF : UInt32(size))
         ch.append(u16: UInt16(nameData.count)); ch.append(u16: UInt16(extraCentral.count))
-        ch.append(u16: 0); ch.append(u16: 0)
-        ch.append(u16: 0); ch.append(u16: 0); ch.append(u32: (mode << 16) | (item.isDir ? 0x10 : 0))
-        ch.append(u32: big ? 0xFFFF_FFFF : UInt32(localOffset))
+        // 中央目录固定头必须正好 46 字节：commentLen(32) diskStart(34) internalAttr(36) externalAttr(38) localOffset(42)
+        // 之前这里多写了一个 u16，头变成 48 字节，名字整体后移 2 字节 —— 读包只能读出 1 条乱名条目，
+        // 系统同样读不出 Payload/xxx.app，于是「装完图标被收走」。
+        ch.append(u16: 0)                                   // 32 commentLen
+        ch.append(u16: 0)                                   // 34 diskStart
+        ch.append(u16: 0)                                   // 36 internalAttr
+        ch.append(u32: (mode << 16) | (item.isDir ? 0x10 : 0)) // 38 externalAttr
+        ch.append(u32: big ? 0xFFFF_FFFF : UInt32(localOffset)) // 42 localOffset
         ch.append(nameData); ch.append(extraCentral)
+        assert(ch.count == 46 + nameData.count + extraCentral.count)
         central.append(ch)
         count += 1
     }

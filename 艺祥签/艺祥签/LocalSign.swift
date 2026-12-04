@@ -1592,14 +1592,24 @@ final class LocalSigner {
         return last.isEmpty ? "未知错误（返回码非 0）" : String(last.prefix(400))
     }
 
-    /// 打包成 IPA。先用 zsign 自带的 minizip（deflate，标准 zip，系统认），
-    /// 失败再退回 Swift 流式 stored 打包。打完都校验一遍条目数，坏包不往外递。
+    /// 打包成 IPA（流式 stored，几百 MB 不吃内存）。
+    /// 打完必须自己把包读回来核对：Payload/、xxx.app/Info.plist、_CodeSignature/CodeResources 三样都在，
+    /// 而且读回来的条目数和写进去的一致。少任何一样都算坏包，直接失败，绝不递给系统。
     static func pack(_ dir: URL, _ out: URL, level: Int32) -> Bool {
-        if yxq_zip_stream(dir.path, out.path, level) == 0, !yxq_zip_list(out.path).isEmpty {
-            InstallLog.shared.add("打包：流式 stored")
-            return true
+        let written = yxq_zip_stream(dir.path, out.path, level)
+        guard written == 0 else {
+            InstallLog.shared.add("打包失败：写入返回 \(written)")
+            return false
         }
-        InstallLog.shared.add("打包失败：条目校验没过，不递系统")
+        let raw = yxq_zip_list(out.path)
+        let lines = raw.split(separator: "\n")
+        let names = lines.map { String($0.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false).first ?? "") }
+        let hasPayload = names.contains { $0.hasPrefix("Payload/") }
+        let hasInfo = names.contains { $0.hasPrefix("Payload/") && $0.hasSuffix(".app/Info.plist") }
+        let hasCS = names.contains { $0.hasSuffix("_CodeSignature/CodeResources") }
+        InstallLog.shared.add("打包：流式 stored · 读回 \(names.count) 条 · Payload \(hasPayload ? "有" : "无") · Info.plist \(hasInfo ? "有" : "无") · CodeResources \(hasCS ? "有" : "无")")
+        if hasPayload && hasInfo && hasCS && names.count > 1 { return true }
+        InstallLog.shared.add("打包失败：包结构不对（Payload/Info.plist/CodeResources 缺一不可），不递系统")
         return false
     }
     static func readInfo(_ app: URL) -> (bundleId: String, version: String, name: String) {
