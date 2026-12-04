@@ -346,17 +346,14 @@ struct SignView: View {
             ver = info.version
             title = info.name
         }
-        // 没签名的包直接装，系统取完包也会在几秒后把图标收走——先签一次再装（别的签名工具也是这个顺序）
-        // Bundle ID 里带 emoji / 中文（抖音改版包常见）同样装不上，也要重签洗一遍
+        // 装之前一律用本机证书重签一遍：
+        // 1) 没签名的裸包系统取完会直接删图标；2) 别人的证书签的包，本机没有那台设备的授权照样装不上；
+        // 3) Bundle ID 带 emoji / 中文（抖音改版包常见）也必须洗成合法字符。别的签名工具也是「先签再装」。
         let badBundleId = !bid.isEmpty && LocalSigner.sanitizeBundleId(bid) != bid
         if badBundleId { InstallLog.shared.add("Bundle ID 不合法（\(bid)），重签时会被洗成合法值") }
-        if !LocalSigner.isSigned(url) || badBundleId {
-            guard let cert = LocalCertStore.shared.items.first else {
-                state.showToast(.init(text: "这个包没有签名，先到「证书」导入一张证书再装", isError: true))
-                return
-            }
-            InstallLog.shared.add("这个包没有签名，先用现有证书签一次再装")
-            state.showToast(.init(text: "包没签名，正在签名后安装…", isError: false))
+        if let cert = LocalCertStore.shared.items.first {
+            InstallLog.shared.add("安装前重签：\(cert.name) · team \(cert.teamId) · 设备白名单 \(cert.allDevices == true ? "不限" : "\(cert.deviceCount) 台")")
+            state.showToast(.init(text: "正在用证书重签后安装，别退出 App…", isError: false))
             Task {
                 do {
                     let r = try await LocalSigner.shared.sign(ipa: url, cert: cert, options: SignOptions())
@@ -368,6 +365,7 @@ struct SignView: View {
             }
             return
         }
+        InstallLog.shared.add("本机没有证书，直接递原包安装")
         installLocally(url, name: title, bundleId: bid.isEmpty ? "com.yxqsign.signed" : bid, version: ver)
     }
 
