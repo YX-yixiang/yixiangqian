@@ -347,7 +347,10 @@ struct SignView: View {
             title = info.name
         }
         // 没签名的包直接装，系统取完包也会在几秒后把图标收走——先签一次再装（别的签名工具也是这个顺序）
-        if !LocalSigner.isSigned(url) {
+        // Bundle ID 里带 emoji / 中文（抖音改版包常见）同样装不上，也要重签洗一遍
+        let badBundleId = !bid.isEmpty && LocalSigner.sanitizeBundleId(bid) != bid
+        if badBundleId { InstallLog.shared.add("Bundle ID 不合法（\(bid)），重签时会被洗成合法值") }
+        if !LocalSigner.isSigned(url) || badBundleId {
             guard let cert = LocalCertStore.shared.items.first else {
                 state.showToast(.init(text: "这个包没有签名，先到「证书」导入一张证书再装", isError: true))
                 return

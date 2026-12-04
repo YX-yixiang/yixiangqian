@@ -1267,6 +1267,21 @@ final class LocalSigner {
         return s.components(separatedBy: bad).joined(separator: "_")
     }
 
+    /// Bundle ID 清洗：只保留 A-Z a-z 0-9 . -，去掉 emoji / 中文 / 空格等，兜底成 com.yxqsign.app
+    static func sanitizeBundleId(_ raw: String) -> String {
+        var out = ""
+        for u in raw.unicodeScalars {
+            let v = u.value
+            let ok = (v >= 48 && v <= 57) || (v >= 65 && v <= 90) || (v >= 97 && v <= 122) || v == 45 || v == 46
+            if ok { out.unicodeScalars.append(u) }
+        }
+        while out.hasPrefix(".") { out.removeFirst() }
+        while out.hasSuffix(".") { out.removeLast() }
+        if out.isEmpty { return "com.yxqsign.app" }
+        if !out.contains(".") { out += ".yxq" }
+        return out
+    }
+
     /// 只修改模式：把 Info.plist、图标、目录清理一次性做完，不签名
     static func applyEdits(_ app: URL, options: SignOptions, bundleId: String) throws {
         let fm = FileManager.default
@@ -1308,6 +1323,15 @@ final class LocalSigner {
         }
         if options.fixWhiteIcon {
             Self.fixWhiteIcon(app, pl: &pl)
+        }
+        // Bundle ID 只允许 字母 / 数字 / 点 / 横线；抖音改版包常用 emoji 后缀（com.ss.iphone.ugc.Aweme😡），
+        // 这种 id 系统装完会直接把图标收走，必须先洗成合法字符
+        if let rawId = pl["CFBundleIdentifier"] as? String {
+            let clean = Self.sanitizeBundleId(rawId)
+            if clean != rawId {
+                pl["CFBundleIdentifier"] = clean
+                InstallLog.shared.add("Bundle ID 含非法字符，已改为 \(clean)")
+            }
         }
         let out = try PropertyListSerialization.data(fromPropertyList: pl, format: .xml, options: 0)
         try out.write(to: url)
