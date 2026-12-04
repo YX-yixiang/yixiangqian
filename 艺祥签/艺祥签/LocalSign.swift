@@ -2473,7 +2473,9 @@ final class DeviceInstaller {
         return (bid, ver, name)
     }
 
-    /// 把签好的 ipa 解压到临时目录，取出 Payload/xxx.app —— 系统安装服务也能直接吃 .app 目录    private static func unpackAppPath(_ ipa: URL) -> String? {        let dir = FileManager.default.temporaryDirectory
+    /// 把签好的 ipa 解压到临时目录，取出 Payload/xxx.app —— 系统安装服务也能直接吃 .app 目录
+    private static func unpackAppPath(_ ipa: URL) -> String? {
+        let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("yxq-install-\(UUID().uuidString.prefix(8))")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         guard yxq_unzip(ipa.path, dir.path) == 0 else { return nil }
