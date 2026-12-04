@@ -2108,15 +2108,19 @@ final class LocalInstallServer {
     private var ipaURL: URL?
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
     private(set) var port: UInt16 = 0
-    /// 直连 itms 链接：安装页打不开时兜底
+    /// https 回环端口（通道 A）
+    private(set) var tlsPort: UInt16 = 0
+    /// 本机 http 端口（通道 B 递包用）
+    private(set) var httpPort: UInt16 = 0
+    /// 最终选中的 itms 安装链接
     private(set) var directURL: URL?
     private var bundleId = "com.yxqsign.signed"
     private var version = "1.0"
     private var title = "应用"
 
-    /// 起本机 HTTPS 服务并返回 itms 安装链接。
-    /// 系统安装器只认「受信任的 HTTPS 清单」，所以用 lh.yixsc.cn 的公网真证书在本机回环上开 TLS，
-    /// 清单里再指回自己（https://lh.yixsc.cn:端口/app.ipa）——包不出手机、不经过任何服务器。
+    /// 起本机服务，准备两条安装通道（哪条通走哪条）：
+    /// A 本机 https 回环：lh.yixsc.cn 的真证书打在 127.0.0.1 上，清单和包都在手机里跑；
+    /// B 兜底：清单由 sign.yixsc.cn/plist.php 现生成（几百字节 XML，不存包），包仍然是 http://127.0.0.1 本机回环。
     /// 点安装后 App 会进后台，所以同时开静音保活，别让本地服务被系统挂起。
     func installLinks(ipa: URL, bundleId: String, version: String, title: String) -> (local: URL?, lan: URL?) {
         ipaURL = ipa
@@ -2129,26 +2133,24 @@ final class LocalInstallServer {
         tls.version = version
         tls.title = title
         tls.onLog = { text in InstallLog.shared.add(text) }
-
-        guard let p = tls.start(from: 8710, to: 8790) else {
-            InstallLog.shared.add("本机 HTTPS 服务起不来：8710-8790 全失败")
-            return (nil, nil)
+        if let tp = tls.start(from: 8710, to: 8730) {
+            tlsPort = tp
+        } else {
+            InstallLog.shared.add("本机 https 回环没起来，走清单兜底")
         }
-        port = p
+
+        server.ipaURLProvider = { [weak self] in self?.ipaURL }
+        server.onRequest = { text in InstallLog.shared.add("本机请求 \(text)") }
+        let httpFrom = tlsPort == 0 ? 8710 : 8740
+        if let hp = server.start(from: httpFrom, to: httpFrom + 40) {
+            httpPort = hp
+        } else {
+            InstallLog.shared.add("本机 http 服务没起来：\(httpFrom)-\(httpFrom + 40)")
+        }
+
         keepAlive()
         InstallAudioKeeper.shared.start()
-        let link = makeInstallURL(port: p)
-        directURL = link
-        InstallLog.shared.add("安装链接=\(link?.absoluteString ?? "无")")
-        return (link, nil)
-    }
-
-    private func makeInstallURL(port: UInt16) -> URL? {
-        let manifestURL = "https://\(LHInstallCert.host):\(port)/app.plist"
-        var allowed = CharacterSet.alphanumerics
-        allowed.insert(charactersIn: "-._~")
-        let encoded = manifestURL.addingPercentEncoding(withAllowedCharacters: allowed) ?? manifestURL
-        return URL(string: "itms-services://?action=download-manifest&url=\(encoded)")
+        return (nil, nil)
     }
 
     /// 本机安装页：Safari 里点「安装」按钮，系统才会弹安装确认
@@ -2204,26 +2206,84 @@ final class LocalInstallServer {
         return found
     }
 
-    /// 拉起系统安装前自测一次：本机回环上的 HTTPS 清单必须真的能取到。
-    /// 这里同时验证两件事：DNS（lh.yixsc.cn 是否解析到 127.0.0.1）和 TLS（真证书是否被系统信任）。
+    /// 拉起系统安装前自测：先试通道 A（本机 https 回环），不通再试通道 B（清单服务 + 本机 ipa）。
+    /// 选中的链接写进 directURL，调用方直接打开它，别再自己拼。
     func selfCheck(host: String = LHInstallCert.host, completion: @escaping (Bool) -> Void) {
-        guard port != 0, let u = URL(string: "https://\(LHInstallCert.host):\(port)/app.plist") else {
+        if tlsPort != 0 {
+            let manifest = "https://\(LHInstallCert.host):\(tlsPort)/app.plist"
+            probe(manifest, timeout: 6) { [weak self] ok in
+                guard let self else { completion(false); return }
+                if ok {
+                    self.directURL = self.itms(manifest)
+                    InstallLog.shared.add("清单自检通过：本机回环 https")
+                    DispatchQueue.main.async { completion(true) }
+                } else {
+                    InstallLog.shared.add("本机回环 https 不通（lh.yixsc.cn 没指到 127.0.0.1 就会这样），改走清单服务")
+                    self.checkPlistFallback(completion)
+                }
+            }
+        } else {
+            checkPlistFallback(completion)
+        }
+    }
+
+    /// 通道 B：清单由 sign.yixsc.cn 现生成，ipa 仍走本机 http://127.0.0.1
+    private func checkPlistFallback(_ completion: @escaping (Bool) -> Void) {
+        guard httpPort != 0, let manifest = plistServiceURL() else {
+            InstallLog.shared.add("两条安装通道都不可用")
+            completion(false)
+            return
+        }
+        probe(manifest.absoluteString, timeout: 12) { [weak self] ok in
+            guard let self else { completion(false); return }
+            guard ok else {
+                InstallLog.shared.add("清单自检失败：两条路都不通")
+                DispatchQueue.main.async { completion(false) }
+                return
+            }
+            self.directURL = self.itms(manifest.absoluteString)
+            InstallLog.shared.add("清单自检通过：sign.yixsc.cn 清单 + 本机 ipa")
+            DispatchQueue.main.async { completion(true) }
+        }
+    }
+
+    private func plistServiceURL() -> URL? {
+        let payload = "http://127.0.0.1:\(httpPort)/app.ipa"
+        var comps = URLComponents(string: "https://sign.yixsc.cn/plist.php")
+        comps?.queryItems = [
+            URLQueryItem(name: "k", value: "yxq-lh-2026-12"),
+            URLQueryItem(name: "u", value: payload),
+            URLQueryItem(name: "b", value: bundleId),
+            URLQueryItem(name: "v", value: version),
+            URLQueryItem(name: "n", value: title)
+        ]
+        return comps?.url
+    }
+
+    private func itms(_ manifest: String) -> URL? {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        let encoded = manifest.addingPercentEncoding(withAllowedCharacters: allowed) ?? manifest
+        return URL(string: "itms-services://?action=download-manifest&url=\(encoded)")
+    }
+
+    private func probe(_ urlString: String, timeout: TimeInterval, completion: @escaping (Bool) -> Void) {
+        guard let u = URL(string: urlString) else {
             completion(false)
             return
         }
         var req = URLRequest(url: u)
-        req.timeoutInterval = 8
+        req.timeoutInterval = timeout
         req.cachePolicy = .reloadIgnoringLocalCacheData
-        URLSession.shared.dataTask(with: req) { [weak self] data, resp, error in
+        URLSession.shared.dataTask(with: req) { data, resp, error in
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             let len = data?.count ?? 0
             if let error {
-                InstallLog.shared.add("自检 HTTPS 失败：\(error.localizedDescription)（多半是 lh.yixsc.cn 还没解析到 127.0.0.1）")
+                InstallLog.shared.add("自检失败 \(u.host ?? "?"):\(u.port ?? 0)：\(error.localizedDescription)")
             } else {
-                InstallLog.shared.add("自检 https://\(LHInstallCert.host):\(self?.port ?? 0)/app.plist 状态=\(code) 长度=\(len)")
+                InstallLog.shared.add("自检 \(u.host ?? "?"):\(u.port ?? 0) 状态=\(code) 长度=\(len)")
             }
-            let ok = code == 200 && len > 10
-            DispatchQueue.main.async { completion(ok) }
+            completion(code == 200 && len > 40)
         }.resume()
     }
 
@@ -2334,20 +2394,16 @@ final class DeviceInstaller {
             let meta = Self.appMeta(appPath)
             InstallLog.shared.add("应用信息：\(meta.bundleId ?? "?") \(meta.version ?? "?") \(meta.name ?? "?")")
             DispatchQueue.main.async {
-                let links = LocalInstallServer.shared.installLinks(ipa: ipa,
-                                                                  bundleId: meta.bundleId ?? bundleId,
-                                                                  version: meta.version ?? version,
-                                                                  title: meta.name ?? title)
-                var urls: [String] = []
-                if let local = links.local { urls.append(local.absoluteString) }
-                if let lan = links.lan { urls.append(lan.absoluteString) }
-                if let direct = LocalInstallServer.shared.directURL { urls.append(direct.absoluteString) }
-                LocalInstallServer.shared.selfCheck(host: "127.0.0.1") { ok in
-                    InstallLog.shared.add("本机自检：\(ok ? "通" : "不通")")
-                    if ok, !urls.isEmpty {
-                        finish(.ota(urls))
+                _ = LocalInstallServer.shared.installLinks(ipa: ipa,
+                                                           bundleId: meta.bundleId ?? bundleId,
+                                                           version: meta.version ?? version,
+                                                           title: meta.name ?? title)
+                LocalInstallServer.shared.selfCheck { ok in
+                    if ok, let url = LocalInstallServer.shared.directURL {
+                        InstallLog.shared.add("安装链接=\(url.absoluteString)")
+                        finish(.ota([url.absoluteString]))
                     } else {
-                        finish(.failed("本机安装服务没起来（系统接口原因：\(sysReason)）"))
+                        finish(.failed("本机安装通道没起来（系统接口原因：\(sysReason)）"))
                     }
                 }
             }
@@ -3407,7 +3463,7 @@ enum LHInstallCert {
         "lgzk0UqFAtltQQOsj+tDOFhDr3F2IFSzK8ss8Zywx4mcETKtqqpRWnXmYUIC3SOZZ8dMykZ+ci9xIsiYhWA+C0/lwNB6JUs0IkAi" +
         "eKqnKtAmnJQexR2zoIphBCwZ5e7OM249CK4aGmi/MEoMDw8cKO7dPQrtMUYwHwYJKoZIhvcNAQkUMRIeEAB5AGkAeABzAGMALQBs" +
         "AGgwIwYJKoZIhvcNAQkVMRYEFA7IQRCTRnW7C6oT3mEovt/BDbZWMEEwMTANBglghkgBZQMEAgEFAAQg+6TCJwX1nUtRpFNIlBeJ" +
-        "PHGcXqDw7wx0xf8/lbGX3IYECLJqrV2sQgvFAgIIAA==" +
+        "PHGcXqDw7wx0xf8/lbGX3IYECLJqrV2sQgvFAgIIAA=="
     ]
 
     private static var cache: (SecIdentity, [SecCertificate])?
