@@ -236,7 +236,7 @@ func yxq_zip_list(_ zipPath: String) -> String {
 /// 旧实现是「每个文件整包读进内存 + 整份 zip 拼在一个 Data 里」，446MB 的小红书直接把条目丢掉，
 /// 打出来的 IPA iOS 读不了 —— 「装完图标消失」就是这么来的。
 @discardableResult
-func yxq_zip(_ baseDir: String, _ outIpa: String, _ level: Int32) -> Int32 {
+func yxq_zip_stream(_ baseDir: String, _ outIpa: String, _ level: Int32) -> Int32 {
     _ = level
     let fm = FileManager.default
     let base = URL(fileURLWithPath: baseDir, isDirectory: true)

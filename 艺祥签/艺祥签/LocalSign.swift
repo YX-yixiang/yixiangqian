@@ -891,7 +891,7 @@ final class LocalSigner {
 
             if options.modifyOnly {
                 // 只改包、不重签
-                guard yxq_zip(unpack.path, out.path, Int32(options.zipLevel)) == 0 else { throw LocalSignError.zip }
+                guard Self.pack(unpack, out, level: Int32(options.zipLevel)) else { throw LocalSignError.zip }
                 let info = Self.readInfo(app)
                 iconBox.path = Self.exportIcon(app: app, destDir: signedDir, key: stamp)
                 if usingWorkspace != nil { WorkspaceCache.clear(ipa) }
@@ -927,7 +927,7 @@ final class LocalSigner {
             let teamOK = !team.isEmpty && provData.range(of: Data(team.utf8)) != nil
             InstallLog.shared.add("签名自检：描述文件 \(provData.isEmpty ? "缺失" : "已写入 \(provData.count) 字节") · team \(team.isEmpty ? "无" : team)\(teamOK ? " 匹配" : " 不匹配") · CodeResources \(FileManager.default.fileExists(atPath: csFile.path) ? "已生成" : "缺失")")
 
-            guard yxq_zip(unpack.path, out.path, Int32(options.zipLevel)) == 0 else { throw LocalSignError.zip }
+            guard Self.pack(unpack, out, level: Int32(options.zipLevel)) else { throw LocalSignError.zip }
 
             let info = Self.readInfo(app)
             // 产物结构检查：Payload 目录、_CodeSignature 有没有真的打进 zip
@@ -1590,6 +1590,21 @@ final class LocalSigner {
         return last.isEmpty ? "未知错误（返回码非 0）" : String(last.prefix(400))
     }
 
+    /// 打包成 IPA。先用 zsign 自带的 minizip（deflate，标准 zip，系统认），
+    /// 失败再退回 Swift 流式 stored 打包。打完都校验一遍条目数，坏包不往外递。
+    static func pack(_ dir: URL, _ out: URL, level: Int32) -> Bool {
+        if yxq_zip(dir.path, out.path, level) == 0, !yxq_zip_list(out.path).isEmpty {
+            InstallLog.shared.add("打包：minizip（deflate）")
+            return true
+        }
+        try? FileManager.default.removeItem(at: out)
+        if yxq_zip_stream(dir.path, out.path, level) == 0, !yxq_zip_list(out.path).isEmpty {
+            InstallLog.shared.add("打包：流式 stored")
+            return true
+        }
+        InstallLog.shared.add("打包失败：两种打包器都没打出来")
+        return false
+    }
     static func readInfo(_ app: URL) -> (bundleId: String, version: String, name: String) {
         guard let d = try? Data(contentsOf: app.appendingPathComponent("Info.plist")),
               let any = try? PropertyListSerialization.propertyList(from: d, options: [], format: nil),
