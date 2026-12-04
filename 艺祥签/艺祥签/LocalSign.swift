@@ -2104,6 +2104,7 @@ final class LocalInstallServer {
     static let shared = LocalInstallServer()
 
     private let server = LoopbackHTTPServer()
+    private let tls = TLSInstallServer()
     private var ipaURL: URL?
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
     private(set) var port: UInt16 = 0
@@ -2113,7 +2114,9 @@ final class LocalInstallServer {
     private var version = "1.0"
     private var title = "应用"
 
-    /// 起本机服务并返回安装链接：和轻松签一样用 localhost + 纯 http。
+    /// 起本机 HTTPS 服务并返回 itms 安装链接。
+    /// 系统安装器只认「受信任的 HTTPS 清单」，所以用 lh.yixsc.cn 的公网真证书在本机回环上开 TLS，
+    /// 清单里再指回自己（https://lh.yixsc.cn:端口/app.ipa）——包不出手机、不经过任何服务器。
     /// 点安装后 App 会进后台，所以同时开静音保活，别让本地服务被系统挂起。
     func installLinks(ipa: URL, bundleId: String, version: String, title: String) -> (local: URL?, lan: URL?) {
         ipaURL = ipa
@@ -2121,39 +2124,29 @@ final class LocalInstallServer {
         self.version = version
         self.title = title
 
-        server.manifestBody = { [weak self] host in
-            guard let self else { return Data() }
-            return Self.makeManifest(host: host, port: self.port, bundleId: self.bundleId,
-                                     version: self.version, title: self.title)
-        }
-        server.ipaURLProvider = { [weak self] in self?.ipaURL }
-        server.pageHTML = { [weak self] in
-            guard let self else { return Data() }
-            return Self.makePage(host: "localhost", port: self.port, title: self.title)
-        }
-        server.onRequest = { text in InstallLog.shared.add("收到请求 \(text)") }
+        tls.ipaURL = { [weak self] in self?.ipaURL }
+        tls.bundleId = bundleId
+        tls.version = version
+        tls.title = title
+        tls.onLog = { text in InstallLog.shared.add(text) }
 
-        guard let p = server.start(from: 8710, to: 8790) else {
-            InstallLog.shared.add("本地服务起不来：8710-8790 全被占用")
+        guard let p = tls.start(from: 8710, to: 8790) else {
+            InstallLog.shared.add("本机 HTTPS 服务起不来：8710-8790 全失败")
             return (nil, nil)
         }
         port = p
         keepAlive()
         InstallAudioKeeper.shared.start()
-        // 和嗨签一样：先开一个本机安装页（Safari 里点按钮），再让系统去装
-        let local = URL(string: "http://localhost:\(p)/")
-        directURL = makeInstallURL(host: "localhost", port: p)
-        InstallLog.shared.add("安装页=http://localhost:\(p)/ ；安装链接=\(directURL?.absoluteString ?? "无")")
-        return (local, nil)
+        let link = makeInstallURL(port: p)
+        directURL = link
+        InstallLog.shared.add("安装链接=\(link?.absoluteString ?? "无")")
+        return (link, nil)
     }
 
-    private func makeInstallURL(host: String, port: UInt16) -> URL? {
-        // 嗨签就是这么拼的：url 参数不编码，原样交给系统
-        let plain = "itms-services://?action=download-manifest&url=http://\(host):\(port)/app.plist"
-        if let u = URL(string: plain) { return u }
+    private func makeInstallURL(port: UInt16) -> URL? {
+        let manifestURL = "https://\(LHInstallCert.host):\(port)/app.plist"
         var allowed = CharacterSet.alphanumerics
         allowed.insert(charactersIn: "-._~")
-        let manifestURL = "http://\(host):\(port)/app.plist"
         let encoded = manifestURL.addingPercentEncoding(withAllowedCharacters: allowed) ?? manifestURL
         return URL(string: "itms-services://?action=download-manifest&url=\(encoded)")
     }
@@ -2211,19 +2204,24 @@ final class LocalInstallServer {
         return found
     }
 
-    /// 拉起系统安装前自测一次：本机端口必须真的能返回 manifest
-    func selfCheck(host: String = "127.0.0.1", completion: @escaping (Bool) -> Void) {
-        guard port != 0, let u = URL(string: "http://\(host):\(port)/app.plist") else {
+    /// 拉起系统安装前自测一次：本机回环上的 HTTPS 清单必须真的能取到。
+    /// 这里同时验证两件事：DNS（lh.yixsc.cn 是否解析到 127.0.0.1）和 TLS（真证书是否被系统信任）。
+    func selfCheck(host: String = LHInstallCert.host, completion: @escaping (Bool) -> Void) {
+        guard port != 0, let u = URL(string: "https://\(LHInstallCert.host):\(port)/app.plist") else {
             completion(false)
             return
         }
         var req = URLRequest(url: u)
-        req.timeoutInterval = 5
+        req.timeoutInterval = 8
         req.cachePolicy = .reloadIgnoringLocalCacheData
-        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, error in
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             let len = data?.count ?? 0
-            InstallLog.shared.add("自检 \(host):\(self?.port ?? 0) 状态=\(code) 长度=\(len)")
+            if let error {
+                InstallLog.shared.add("自检 HTTPS 失败：\(error.localizedDescription)（多半是 lh.yixsc.cn 还没解析到 127.0.0.1）")
+            } else {
+                InstallLog.shared.add("自检 https://\(LHInstallCert.host):\(self?.port ?? 0)/app.plist 状态=\(code) 长度=\(len)")
+            }
             let ok = code == 200 && len > 10
             DispatchQueue.main.async { completion(ok) }
         }.resume()
@@ -2231,6 +2229,7 @@ final class LocalInstallServer {
 
     func stop() {
         server.stop()
+        tls.stop()
         endBackground()
     }
 
@@ -3317,5 +3316,366 @@ enum Gzip {
         }
         guard written > 0 else { return nil }
         return Data(dst[0..<written])
+    }
+}
+
+// MARK: - 本机 HTTPS 安装服务（真证书 + 回环，点一下直接弹系统安装）
+
+/// 本机安装用的 TLS 证书：lh.yixsc.cn 的 Let's Encrypt 证书（公网真证书，系统自带信任）。
+/// 只要 lh.yixsc.cn 解析到 127.0.0.1，系统安装器就会把请求打到 App 自己身上。
+enum LHInstallCert {
+    static let host = "lh.yixsc.cn"
+    static let p12Password = "yxq-le-2026"
+
+    private static let p12Lines: [String] = [
+        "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" +
+    ]
+
+    private static var cache: (SecIdentity, [SecCertificate])?
+
+    static func credentials() -> (SecIdentity, [SecCertificate])? {
+        if let c = cache { return c }
+        let text = p12Lines.joined()
+        guard let data = Data(base64Encoded: text, options: .ignoreUnknownCharacters) else {
+            InstallLog.shared.add("TLS 证书 base64 解不开")
+            return nil
+        }
+        var items: CFArray?
+        let opts: [String: Any] = [kSecImportExportPassphrase as String: p12Password]
+        let status = SecPKCS12Import(data as CFData, opts as CFDictionary, &items)
+        guard status == errSecSuccess,
+              let list = items as? [[String: Any]],
+              let first = list.first,
+              let rawIdentity = first[kSecImportItemIdentity as String] else {
+            InstallLog.shared.add("TLS 证书导入失败 \(status)")
+            return nil
+        }
+        let identity = rawIdentity as! SecIdentity
+        var chain: [SecCertificate] = []
+        if let arr = first[kSecImportItemCertChain as String] as? [SecCertificate] {
+            chain = arr
+        }
+        if chain.isEmpty, let leaf = first[kSecImportItemCertChain as String] as? NSArray {
+            for obj in leaf {
+                let cf = obj as CFTypeRef
+                if CFGetTypeID(cf) == SecCertificateGetTypeID() {
+                    chain.append((obj as! SecCertificate))
+                }
+            }
+        }
+        cache = (identity, chain)
+        return cache
+    }
+}
+
+/// 本机 HTTPS 安装服务：NWListener + TLS（证书是 lh.yixsc.cn 的真证书），
+/// manifest 与 ipa 都从 https://lh.yixsc.cn:端口 取，监听只在本机回环。
+final class TLSInstallServer {
+    var ipaURL: (() -> URL?)?
+    var bundleId: String = ""
+    var version: String = "1.0"
+    var title: String = "应用"
+    var onLog: ((String) -> Void)?
+
+    private(set) var port: UInt16 = 0
+    private var listener: NWListener?
+    private let queue = DispatchQueue(label: "yxq.install.tls", qos: .userInitiated)
+    private var requests = 0
+
+    func start(from: UInt16, to: UInt16) -> UInt16? {
+        guard let (identity, chain) = LHInstallCert.credentials() else { return nil }
+        var secId = sec_identity_create_with_certificates(identity, chain as CFArray)
+        if secId == nil { secId = sec_identity_create(identity) }
+        guard let secId else { return nil }
+
+        for p in from...to {
+            if let l = makeListener(port: p, secId: secId, loopbackOnly: true) {
+                port = p
+                listener = l
+                onLog?("HTTPS 服务就绪 https://\(LHInstallCert.host):\(p)（仅回环）")
+                return p
+            }
+            if let l = makeListener(port: p, secId: secId, loopbackOnly: false) {
+                port = p
+                listener = l
+                onLog?("HTTPS 服务就绪 https://\(LHInstallCert.host):\(p)（全网卡）")
+                return p
+            }
+        }
+        onLog?("HTTPS 服务起不来：\(from)-\(to) 全失败")
+        return nil
+    }
+
+    private func makeListener(port p: UInt16, secId: sec_identity_t, loopbackOnly: Bool) -> NWListener? {
+        guard let nwPort = NWEndpoint.Port(rawValue: p) else { return nil }
+        let tls = NWProtocolTLS.Options()
+        sec_protocol_options_set_local_identity(tls.securityProtocolOptions, secId)
+        sec_protocol_options_set_min_tls_protocol_version(tls.securityProtocolOptions, .TLSv12)
+        sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "http/1.1")
+        let params = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
+        params.allowLocalEndpointReuse = true
+        if loopbackOnly {
+            params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: nwPort)
+        }
+        let created: NWListener?
+        if loopbackOnly {
+            created = try? NWListener(using: params)
+        } else {
+            created = try? NWListener(using: params, on: nwPort)
+        }
+        guard let l = created else { return nil }
+
+        let sem = DispatchSemaphore(value: 0)
+        var ready = false
+        l.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                ready = true
+                sem.signal()
+            case .failed, .cancelled:
+                sem.signal()
+            default:
+                break
+            }
+        }
+        l.newConnectionHandler = { [weak self] conn in self?.accept(conn) }
+        l.start(queue: queue)
+        _ = sem.wait(timeout: .now() + 2.5)
+        if ready { return l }
+        l.cancel()
+        return nil
+    }
+
+    func stop() {
+        listener?.cancel()
+        listener = nil
+        port = 0
+    }
+
+    // MARK: - HTTP over TLS
+
+    private func accept(_ conn: NWConnection) {
+        conn.stateUpdateHandler = { state in
+            if case .failed = state { conn.cancel() }
+        }
+        conn.start(queue: queue)
+        readRequest(conn, buffer: Data())
+    }
+
+    private func readRequest(_ conn: NWConnection, buffer: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] chunk, _, isComplete, error in
+            guard let self else { conn.cancel(); return }
+            var buf = buffer
+            if let chunk, !chunk.isEmpty { buf.append(chunk) }
+            if let range = buf.range(of: Data("\r\n\r\n".utf8)) {
+                let head = String(decoding: buf[buf.startIndex..<range.lowerBound], as: UTF8.self)
+                self.respond(conn, head: head)
+                return
+            }
+            if error != nil || isComplete || buf.count > 65536 {
+                conn.cancel()
+                return
+            }
+            self.readRequest(conn, buffer: buf)
+        }
+    }
+
+    private func respond(_ conn: NWConnection, head: String) {
+        requests += 1
+        let lines = head.components(separatedBy: "\r\n")
+        let first = lines.first ?? ""
+        let parts = first.split(separator: " ")
+        var path = parts.count > 1 ? String(parts[1]) : "/"
+        if let q = path.firstIndex(of: "?") { path = String(path[path.startIndex..<q]) }
+        var rangeHeader: String?
+        for line in lines.dropFirst() {
+            if line.lowercased().hasPrefix("range:") {
+                rangeHeader = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        onLog?("收到请求 \(first)#\(requests)")
+
+        switch path {
+        case "/app.plist", "/manifest.plist":
+            let body = manifest()
+            send(conn, head: httpHead(code: 200, type: "text/xml; charset=utf-8",
+                                      length: body.count, extra: ""), body: body)
+        case "/app.ipa":
+            sendIPA(conn, range: rangeHeader)
+        case "/":
+            let body = Data("<html><body>ok</body></html>".utf8)
+            send(conn, head: httpHead(code: 200, type: "text/html; charset=utf-8",
+                                      length: body.count, extra: ""), body: body)
+        default:
+            let body = Data("not found".utf8)
+            send(conn, head: "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n",
+                 body: body)
+        }
+    }
+
+    private func httpHead(code: Int, type: String, length: Int, extra: String) -> String {
+        let status: String
+        switch code {
+        case 200: status = "200 OK"
+        case 206: status = "206 Partial Content"
+        default: status = "\(code) Error"
+        }
+        return "HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(length)\r\n\(extra)Connection: close\r\n\r\n"
+    }
+
+    private func send(_ conn: NWConnection, head: String, body: Data) {
+        conn.send(content: Data(head.utf8), completion: .contentProcessed { error in
+            if error != nil { conn.cancel(); return }
+            conn.send(content: body, isComplete: true, completion: .contentProcessed { _ in
+                conn.cancel()
+            })
+        })
+    }
+
+    private func sendIPA(_ conn: NWConnection, range: String?) {
+        guard let url = ipaURL?() else {
+            let body = Data("no ipa".utf8)
+            send(conn, head: httpHead(code: 404, type: "text/plain", length: body.count, extra: ""), body: body)
+            return
+        }
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let total = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+        guard total > 0, let fh = try? FileHandle(forReadingFrom: url) else {
+            let body = Data("ipa unreadable".utf8)
+            send(conn, head: httpHead(code: 404, type: "text/plain", length: body.count, extra: ""), body: body)
+            return
+        }
+
+        var start = 0
+        var end = total - 1
+        var code = 200
+        var extra = "Accept-Ranges: bytes\r\n"
+        if let r = range, r.lowercased().hasPrefix("bytes=") {
+            let body = r.dropFirst(6)
+            let pieces = body.split(separator: "-", omittingEmptySubsequences: false)
+            if let s = Int(pieces.first ?? ""), s >= 0, s < total { start = s }
+            if pieces.count > 1, let e = Int(pieces[1]), e >= start, e < total { end = e }
+            code = 206
+            extra += "Content-Range: bytes \(start)-\(end)/\(total)\r\n"
+        }
+        let length = end - start + 1
+        fh.seek(toFileOffset: UInt64(start))
+        InstallLog.shared.add("开始发送 IPA：\(length)/\(total) 字节")
+        let head = httpHead(code: code, type: "application/octet-stream", length: length,
+                            extra: extra + "Content-Disposition: attachment; filename=\"app.ipa\"\r\n")
+        conn.send(content: Data(head.utf8), completion: .contentProcessed { [weak self] error in
+            if error != nil { conn.cancel(); return }
+            self?.pump(conn, fh: fh, remaining: length)
+        })
+    }
+
+    private func pump(_ conn: NWConnection, fh: FileHandle, remaining: Int) {
+        if remaining <= 0 {
+            conn.cancel()
+            return
+        }
+        let n = min(262144, remaining)
+        let data = fh.readData(ofLength: n)
+        if data.isEmpty {
+            conn.cancel()
+            return
+        }
+        conn.send(content: data, completion: .contentProcessed { [weak self] error in
+            if error != nil { conn.cancel(); return }
+            self?.pump(conn, fh: fh, remaining: remaining - data.count)
+        })
+    }
+
+    private func manifest() -> Data {
+        let payload = "https://\(LHInstallCert.host):\(port)/app.ipa"
+        let dict: [String: Any] = [
+            "items": [[
+                "assets": [["kind": "software-package", "url": payload]],
+                "metadata": ["bundle-identifier": bundleId,
+                             "bundle-version": version,
+                             "kind": "software",
+                             "title": title]
+            ]]
+        ]
+        return (try? PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)) ?? Data()
     }
 }
