@@ -40,6 +40,10 @@ struct LocalCert: Codable, Identifiable, Equatable {
     var profileUuid: String?
     var createdProfileAt: String?
 
+    /// 同一本证书可以绑多份描述文件（通配的、绑定具体 id 的都留着）。
+    /// 旧版只存一份、后导入的会把前一份覆盖掉，导致明明有通配描述文件却用不上。
+    var extraProvPaths: [String]?
+
     /// 沙盒路径会随重装/更新变化，所以存相对路径，用的时候再解析成当前容器的绝对路径
     var p12Resolved: String { LocalCertStore.resolve(p12Path) }
     var provResolved: String { LocalCertStore.resolve(provPath) }
@@ -276,20 +280,33 @@ final class LocalCertStore: ObservableObject {
         return "发布证书（App Store）"
     }
 
-    /// 给已有证书补/换描述文件（旧版路径失效时也能救回来）
+    /// 给已有证书补/换描述文件。同一本证书的多份描述文件全部保留，签名时按包 id 挑最合适的那份。
     @discardableResult
     func attachProfile(_ url: URL, to cert: LocalCert) throws -> LocalCert {
-        let dst = dir.appendingPathComponent("\(cert.id).mobileprovision")
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        // 先拷到临时位置解析出 UUID，再按 UUID 落盘，避免同名覆盖
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("prov-\(UUID().uuidString).mobileprovision")
+        try? FileManager.default.removeItem(at: tmp)
+        try FileManager.default.copyItem(at: url, to: tmp)
+        let meta = try Self.parseProvision(tmp)
+        let tag = meta.uuid.isEmpty ? UUID().uuidString : meta.uuid
+        let rel = "Certs/\(cert.id)-\(tag).mobileprovision"
+        let dst = dir.appendingPathComponent("\(cert.id)-\(tag).mobileprovision")
         if FileManager.default.fileExists(atPath: dst.path) {
             try FileManager.default.removeItem(at: dst)
         }
-        try FileManager.default.copyItem(at: url, to: dst)
-        let meta = try Self.parseProvision(dst)
+        try FileManager.default.moveItem(at: tmp, to: dst)
 
         var c = cert
-        c.provPath = "Certs/\(cert.id).mobileprovision"
+        // 旧的主描述文件也收进候选，别丢
+        var extras = c.extraProvPaths ?? []
+        if !c.provPath.isEmpty, c.provPath != rel, !extras.contains(c.provPath) {
+            extras.append(c.provPath)
+        }
+        extras.removeAll { $0 == rel }
+        c.extraProvPaths = extras.isEmpty ? nil : extras
+        c.provPath = rel
         c.bundleId = meta.bundleId
         if !meta.teamId.isEmpty { c.teamId = meta.teamId }
         if !meta.expireAt.isEmpty { c.expireAt = meta.expireAt }
@@ -308,15 +325,63 @@ final class LocalCertStore: ObservableObject {
         return c
     }
 
+    /// 这本证书下所有可用的描述文件（主那份排在最前），已解析成当前容器的绝对路径。
+    func profileCandidates(_ c: LocalCert) -> [String] {
+        var rels: [String] = []
+        if !c.provPath.isEmpty { rels.append(c.provPath) }
+        for p in c.extraProvPaths ?? [] where !p.isEmpty && !rels.contains(p) { rels.append(p) }
+        var out: [String] = []
+        for r in rels {
+            let abs = Self.resolve(r)
+            if !abs.isEmpty, !out.contains(abs) { out.append(abs) }
+        }
+        return out
+    }
+
+    /// 按包 Bundle ID 挑描述文件：精确绑定 > 前缀通配 > 全通配 > 主那份兜底。
+    /// 返回选中的绝对路径；候选为空时返回空串。
+    func bestProfile(_ c: LocalCert, bundleId: String) -> (path: String, appId: String, name: String, how: String, total: Int) {
+        let cands = profileCandidates(c)
+        guard !cands.isEmpty else { return (path: "", appId: "", name: "", how: "无", total: 0) }
+        var fallback = (path: cands[0], appId: "", name: "", how: "兜底（主描述文件）")
+        var best: (path: String, appId: String, name: String, how: String)?
+        var bestRank = 99
+        for p in cands {
+            guard let m = try? Self.parseProvision(URL(fileURLWithPath: p)) else { continue }
+            let appId = m.appId
+            if fallback.appId.isEmpty {
+                fallback = (path: p, appId: appId, name: m.name, how: "兜底（主描述文件）")
+            }
+            guard !appId.isEmpty else { continue }
+            let body = appId.split(separator: ".").dropFirst().joined(separator: ".")
+            var rank = 99
+            var how = ""
+            if body == "*" {
+                rank = 3; how = "全通配"
+            } else if body.hasSuffix("*") {
+                let prefix = String(body.dropLast())
+                if !bundleId.isEmpty, bundleId.hasPrefix(prefix) { rank = 2; how = "前缀通配" }
+            } else if !bundleId.isEmpty, body == bundleId {
+                rank = 1; how = "精确绑定"
+            }
+            if rank < bestRank {
+                bestRank = rank
+                best = (path: p, appId: appId, name: m.name, how: how)
+            }
+        }
+        if let b = best {
+            return (path: b.path, appId: b.appId, name: b.name, how: b.how, total: cands.count)
+        }
+        return (path: fallback.path, appId: fallback.appId, name: fallback.name, how: fallback.how, total: cands.count)
+    }
+
     func remove(_ c: LocalCert) {
         let p12 = c.p12Resolved.isEmpty
             ? dir.appendingPathComponent("\(c.id).p12").path
             : c.p12Resolved
-        let prov = c.provResolved.isEmpty
-            ? dir.appendingPathComponent("\(c.id).mobileprovision").path
-            : c.provResolved
         try? FileManager.default.removeItem(atPath: p12)
-        try? FileManager.default.removeItem(atPath: prov)
+        for p in profileCandidates(c) { try? FileManager.default.removeItem(atPath: p) }
+        try? FileManager.default.removeItem(atPath: dir.appendingPathComponent("\(c.id).mobileprovision").path)
         items.removeAll { $0.id == c.id }
         save()
     }
@@ -824,9 +889,19 @@ final class LocalSigner {
               cert: LocalCert?,
               options: SignOptions) async throws -> LocalSignResult {
         let p12 = cert?.p12Resolved ?? ""
-        let prov = cert?.provResolved ?? ""
+        var prov = cert?.provResolved ?? ""
         let password = cert?.password ?? ""
         let certBundle = cert?.bundleId ?? ""
+
+        // 同一本证书可能绑了多份描述文件（通配的 / 绑定具体 id 的）。
+        // 按包的 Bundle ID 挑最合适的那份，别死抱着主那份 —— 之前只存一份，通配那份被覆盖掉了。
+        if let c = cert, !options.modifyOnly {
+            let pick = await LocalCertStore.shared.bestProfile(c, bundleId: options.bundleId)
+            if !pick.path.isEmpty {
+                prov = pick.path
+                InstallLog.shared.add("描述文件候选 \(pick.total) 份 · 选中「\(pick.name.isEmpty ? "未命名" : pick.name)」AppID=\(pick.appId) · \(pick.how)")
+            }
+        }
 
         if !options.modifyOnly {
             guard cert != nil else { throw LocalSignError.noCert }
@@ -1675,10 +1750,11 @@ final class LocalSigner {
         }
         let crypt = Self.fairPlayCryptId(app.appendingPathComponent(exeName))
         if crypt > 0 {
-            InstallLog.shared.add("预检：主程序 \(exeName) cryptid=\(crypt) —— 未砸壳，不签（签了系统也拒装）")
-            throw LocalSignError.fairPlay(exeName)
+            // 只报不拦：有些砸壳工具把代码解密了但没把 cryptid 改回 0，硬拦会误伤能装的包
+            InstallLog.shared.add("预检：主程序 \(exeName) cryptid=\(crypt) —— 头部仍标记为 FairPlay 加密。若这个包确实已砸壳，是砸壳工具没清标记；若没砸壳，重签后系统会按 sinf 校验拒装（错误码 61）")
+        } else {
+            InstallLog.shared.add("预检：主程序 \(exeName) \(crypt == 0 ? "cryptid=0，未加密，可重签" : "读不到 Mach-O，跳过加密检查")")
         }
-        InstallLog.shared.add("预检：主程序 \(exeName) \(crypt == 0 ? "未加密，可重签" : "读不到 Mach-O，跳过加密检查")")
 
         let root = app.deletingLastPathComponent().deletingLastPathComponent()
         var hits: [URL] = []
