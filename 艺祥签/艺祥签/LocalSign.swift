@@ -802,7 +802,7 @@ final class LocalSigner {
         var bidText = options.bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
         // 描述文件如果绑定了具体 App ID（不是通配），包的 Bundle ID 必须跟它一致，否则系统装完直接删
         var provAppIdText = ""
-        if !prov.isEmpty, let prof = try? LocalCertStore.parseProvision(URL(fileURLWithPath: prov)) {
+        if !prov.isEmpty, let prof = try? await LocalCertStore.parseProvision(URL(fileURLWithPath: prov)) {
             provAppIdText = prof.appId
             if !prof.appId.isEmpty, !prof.appId.contains("*"),
                let dot = prof.appId.firstIndex(of: ".") {
@@ -884,22 +884,18 @@ final class LocalSigner {
             }
             let hasCS = entryRaw.contains("_CodeSignature/CodeResources")
             InstallLog.shared.add("产物检查：\(entries.count) 个条目 · 起始 \(names.joined(separator: " | ")) · CodeResources \(hasCS ? "在包里" : "不在包里")")
-            // 描述文件 App ID 必须和包的 bundle id 匹配，否则系统直接拒装
-            var provAppId = ""
-            if let prof = try? LocalCertStore.parseProvision(URL(fileURLWithPath: prov)) {
-                provAppId = prof.appId
-            }
-            if !provAppId.isEmpty {
-                let wildcard = provAppId.contains("*")
-                let matched = wildcard || provAppId.hasSuffix(info.bundleId)
-                InstallLog.shared.add("描述文件 AppID=\(provAppId) · 包 id=\(info.bundleId) \(matched ? "匹配" : "不匹配，系统会拒装")")
-            }
             iconBox.path = Self.exportIcon(app: app, destDir: signedDir, key: stamp)
             return LocalSignResult(ipa: out,
                                    bundleId: info.bundleId.isEmpty ? certBundle : info.bundleId,
                                    version: info.version,
                                    name: info.name.isEmpty ? baseName : info.name)
         }.value
+
+        if !provAppIdText.isEmpty {
+            let wildcard = provAppIdText.contains("*")
+            let matched = wildcard || provAppIdText.hasSuffix(result.bundleId)
+            InstallLog.shared.add("描述文件 AppID=\(provAppIdText) · 包 id=\(result.bundleId) \(matched ? "匹配" : "不匹配，系统会拒装")")
+        }
 
         // 给产物写一份同名 .json 元信息，列表里直接读，不用解包
         var meta: [String: Any] = [
