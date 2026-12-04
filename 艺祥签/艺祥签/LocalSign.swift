@@ -851,6 +851,14 @@ final class LocalSigner {
                 throw LocalSignError.signFailed(Self.tail(txt))
             }
 
+            // 签名自检：证书和描述文件到底有没有真的写进包里
+            let provFile = app.appendingPathComponent("embedded.mobileprovision")
+            let provData = (try? Data(contentsOf: provFile)) ?? Data()
+            let csFile = app.appendingPathComponent("_CodeSignature/CodeResources")
+            let team = cert?.teamId ?? ""
+            let teamOK = !team.isEmpty && provData.range(of: Data(team.utf8)) != nil
+            InstallLog.shared.add("签名自检：描述文件 \(provData.isEmpty ? "缺失" : "已写入 \(provData.count) 字节") · team \(team.isEmpty ? "无" : team)\(teamOK ? " 匹配" : " 不匹配") · CodeResources \(FileManager.default.fileExists(atPath: csFile.path) ? "已生成" : "缺失")")
+
             guard yxq_zip(unpack.path, out.path, Int32(options.zipLevel)) == 0 else { throw LocalSignError.zip }
 
             let info = Self.readInfo(app)

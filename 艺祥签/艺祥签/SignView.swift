@@ -1489,9 +1489,22 @@ struct SignOptionsSheet: View {
     }
 
     /// 插件库里勾选的插件，直接进注入列表，不弹系统文件选择器
+    /// 老版本存盘用的是 UUID 文件名，这里按显示名复制一份再注入，保证 dylib 名字和插件名一致
     private func injectPlugins(_ items: [PluginFile]) {
         for p in items {
-            stagePlugin(PluginStore.shared.dir.appendingPathComponent(p.fileName))
+            let src = PluginStore.shared.dir.appendingPathComponent(p.fileName)
+            var name = p.name.isEmpty ? p.fileName : p.name
+            if (name as NSString).pathExtension.isEmpty {
+                let e = (p.fileName as NSString).pathExtension
+                if !e.isEmpty { name += ".\(e)" }
+            }
+            let dst = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+            try? FileManager.default.removeItem(at: dst)
+            if (try? FileManager.default.copyItem(at: src, to: dst)) != nil {
+                stagePlugin(dst)
+            } else {
+                stagePlugin(src)
+            }
         }
     }
 

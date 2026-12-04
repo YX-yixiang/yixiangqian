@@ -1522,7 +1522,18 @@ final class PluginStore: ObservableObject {
         let scoped = fileURL.startAccessingSecurityScopedResource()
         defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
         let ext = fileURL.pathExtension.lowercased()
-        let fileName = "\(UUID().uuidString).\(ext.isEmpty ? "dylib" : ext)"
+        // 保留插件原来的文件名，别用 UUID 盖掉（签名时按文件名注入，名字变了就认不出）
+        var fileName = fileURL.lastPathComponent
+        if fileName.isEmpty { fileName = "plugin.\(ext.isEmpty ? "dylib" : ext)" }
+        if FileManager.default.fileExists(atPath: dir.appendingPathComponent(fileName).path) {
+            let base = (fileName as NSString).deletingPathExtension
+            let e = (fileName as NSString).pathExtension
+            var i = 2
+            while FileManager.default.fileExists(atPath: dir.appendingPathComponent("\(base)-\(i).\(e)").path) {
+                i += 1
+            }
+            fileName = "\(base)-\(i).\(e)"
+        }
         let dest = dir.appendingPathComponent(fileName)
         try FileManager.default.copyItem(at: fileURL, to: dest)
         let size = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int) ?? 0
