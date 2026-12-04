@@ -939,7 +939,7 @@ final class LocalSigner {
             }
             let hasCS = entryRaw.contains("_CodeSignature/CodeResources")
             let outSize = ((try? FileManager.default.attributesOfItem(atPath: out.path))?[.size] as? NSNumber)?.intValue ?? 0
-            InstallLog.shared.add("产物检查：\(entries.count) 个条目 · 起始 \(names.joined(separator: " | ")) · CodeResources \(hasCS ? "在包里" : "不在包里") · 包大小 \(Self.sizeText(outSize))")
+            InstallLog.shared.add("产物检查：\(entries.count) 个条目 · 起始 \(names.joined(separator: " | ")) · CodeResources \(hasCS ? "在包里" : "不在包里") · 包大小 \(ByteCountFormatter.string(fromByteCount: Int64(outSize), countStyle: .file))")
             // 一个条目都没有 = 打包失败，这种包递系统只会「闪一下图标」，直接报错别装
             if entries.isEmpty { try? FileManager.default.removeItem(at: out); throw LocalSignError.zip }
             iconBox.path = Self.exportIcon(app: app, destDir: signedDir, key: stamp)
