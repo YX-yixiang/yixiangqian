@@ -1,9 +1,9 @@
 【更新内容】
-1. 打包日志新增「读回 N 条 · Payload 有/无 · Info.plist 有/无 · CodeResources 有/无」，一眼能看出包结构对不对。
-2. 打包后不再只看「有没有条目」，改成把包读回来逐项核对 Payload/、xxx.app/Info.plist、_CodeSignature/CodeResources，缺任何一样直接判失败，不再把坏包递给系统。
-3. 签名继续保留原包 Bundle ID，不跟随证书 AppID。
+1. 签名前新增「安装预检」，照 LC 的做法逐项过一遍，日志里能看到每一步结果。
+2. 预检会读主程序 Mach-O 的 LC_ENCRYPTION_INFO / LC_ENCRYPTION_INFO_64，直接打印 cryptid，判断这个包到底砸壳了没有。
+3. 预检自动删除包内 SC_Info 与 META-INF（App Store 的 DRM 目录和打包元数据）。
 
 【修复内容】
-1. 修好打出来的 IPA 系统根本读不了的问题：中央目录记录头多写了 2 个字节（写成 48 字节，标准是 46），包内所有文件名整体错位。这就是日志里「1 个条目 · 起始 META-IN · CodeResources 不在包里」的来源，也是随后「没有签名」「解压 .app 失败」「应用信息 ? 1.0」、装完图标被系统收走的真正原因。已用第三方 zip 解析器逐字节复现旧行为并验证修复。
-2. 解包和读包改为共用同一份中央目录解析，两边口径不会再不一致。
-3. 补齐 zip64 读取：超过 4GB 或超过 65535 个条目时，尺寸和偏移在 zip64 记录里，之前会被读成 1 条乱名条目。
+1. 补上一直缺的一步：SC_Info 没删。App Store 原包里的 SC_Info 会让 installd 走 sinf 校验，重签后直接报错误码 61 拒装，表现就是包传完了、图标闪一下被收走。LC 明确会删这个目录，我们之前从来没删过。
+2. 未砸壳的包不再白签一遍：cryptid 不为 0 时直接拦下并说明原因（FairPlay 加密，重签也装不上，换证书没用），不再让用户等几百 MB 签完才发现装不上。
+3. 1.6.4 的打包修复已验证生效：读回 1858 条、Payload / Info.plist / CodeResources 齐全、签名检查已签名、解压 .app 成功、应用信息正确读出 com.xingin.discover 9.57 小红书。

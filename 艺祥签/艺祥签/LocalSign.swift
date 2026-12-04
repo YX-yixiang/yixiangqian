@@ -65,6 +65,7 @@ enum LocalSignError: LocalizedError {
     case signFailed(String)
     case zip
     case engineMissing
+    case fairPlay(String)
 
     var errorDescription: String? {
         switch self {
@@ -74,6 +75,7 @@ enum LocalSignError: LocalizedError {
         case .unzip: return "IPA 解压失败，文件可能损坏"
         case .signFailed(let s): return "本地签名失败：\(s)"
         case .zip: return "签名后重新打包失败"
+        case .fairPlay(let s): return "此 IPA 未砸壳：\(s) 仍是 App Store FairPlay 加密。重签后系统会因 sinf 校验失败拒装（错误码 61），换证书也没用。请先用砸壳后的包再签。"
         case .engineMissing: return "当前这个包还没启用本地签名引擎（zsign 静态库），下一版构建开启"
         }
     }
@@ -885,6 +887,9 @@ final class LocalSigner {
                 throw LocalSignError.unzip
             }
 
+            // 安装预检：未砸壳直接拦下；SC_Info / META-INF 先删掉，否则系统走 sinf 校验报 61
+            try Self.preflight(app)
+
             // 先做包结构清理 / 图标 / Info.plist，再放插件并注入；两条路共用
             try Self.applyEdits(app, options: options, bundleId: bid)
             if !options.injectFiles.isEmpty {
@@ -1590,6 +1595,108 @@ final class LocalSigner {
         let lines = text.split(separator: "\n").map { String($0) }.filter { !$0.isEmpty }
         let last = lines.suffix(4).joined(separator: " · ")
         return last.isEmpty ? "未知错误（返回码非 0）" : String(last.prefix(400))
+    }
+
+    /// 读 Mach-O 里的 cryptid（LC_ENCRYPTION_INFO / LC_ENCRYPTION_INFO_64）。
+    /// 1 = 主程序还是 App Store FairPlay 加密（没砸壳）；0 = 未加密；-1 = 读不出来。
+    static func fairPlayCryptId(_ url: URL) -> Int {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return -1 }
+        defer { try? fh.close() }
+        func bytes(_ off: UInt64, _ n: Int) -> [UInt8] {
+            try? fh.seek(toOffset: off)
+            let d = (try? fh.read(upToCount: n)) ?? Data()
+            return [UInt8](d)
+        }
+        func le32(_ b: [UInt8], _ i: Int) -> UInt32 {
+            guard i >= 0, i + 4 <= b.count else { return 0 }
+            return UInt32(b[i]) | (UInt32(b[i + 1]) << 8) | (UInt32(b[i + 2]) << 16) | (UInt32(b[i + 3]) << 24)
+        }
+        func be32(_ b: [UInt8], _ i: Int) -> UInt32 {
+            guard i >= 0, i + 4 <= b.count else { return 0 }
+            return (UInt32(b[i]) << 24) | (UInt32(b[i + 1]) << 16) | (UInt32(b[i + 2]) << 8) | UInt32(b[i + 3])
+        }
+        let head = bytes(0, 4096)
+        guard head.count >= 32 else { return -1 }
+        var sliceOff: UInt64 = 0
+        let magicBE = be32(head, 0)
+        if magicBE == 0xCAFE_BABE || magicBE == 0xCAFE_BABF {
+            // fat 包：挑 arm64 那一片，挑不到就用第一片
+            let n = Int(be32(head, 4))
+            let is64 = magicBE == 0xCAFE_BABF
+            let stride = is64 ? 32 : 20
+            var best: UInt64 = 0
+            for i in 0..<max(0, min(n, 32)) {
+                let p = 8 + i * stride
+                guard p + stride <= head.count else { break }
+                let cpu = be32(head, p)
+                let off = is64
+                    ? (UInt64(be32(head, p + 8)) << 32) | UInt64(be32(head, p + 12))
+                    : UInt64(be32(head, p + 8))
+                if best == 0 { best = off }
+                if cpu == 0x0100_000C { best = off; break }
+            }
+            guard best > 0 else { return -1 }
+            sliceOff = best
+        }
+        let mh = bytes(sliceOff, 1 << 20)
+        guard mh.count >= 32 else { return -1 }
+        let m = le32(mh, 0)
+        var headerSize = 0
+        if m == 0xFEED_FACF { headerSize = 32 }
+        else if m == 0xFEED_FACE { headerSize = 28 }
+        else { return -1 }
+        let ncmds = Int(le32(mh, 16))
+        var p = headerSize
+        for _ in 0..<max(0, min(ncmds, 4096)) {
+            guard p + 8 <= mh.count else { break }
+            let cmd = le32(mh, p)
+            let sz = Int(le32(mh, p + 4))
+            if sz <= 0 { break }
+            if cmd == 0x21 || cmd == 0x2C {
+                guard p + 20 <= mh.count else { return -1 }
+                return Int(le32(mh, p + 16))
+            }
+            p += sz
+        }
+        return 0
+    }
+
+    /// 安装预检（照 LC 的做法）：
+    /// 1. 主程序仍是 App Store FairPlay 加密 → 直接拦下。重签后 installd 走 sinf 校验必失败（错误码 61），换证书也没用。
+    /// 2. 删掉 SC_Info（App Store 的 DRM 目录）和 META-INF（App Store 打包元数据），留着同样触发 sinf 校验失败。
+    static func preflight(_ app: URL) throws {
+        let fm = FileManager.default
+        var exeName = app.lastPathComponent
+        if let d = try? Data(contentsOf: app.appendingPathComponent("Info.plist")),
+           let any = try? PropertyListSerialization.propertyList(from: d, options: [], format: nil),
+           let pl = any as? [String: Any],
+           let e = pl["CFBundleExecutable"] as? String, !e.isEmpty {
+            exeName = e
+        }
+        let crypt = Self.fairPlayCryptId(app.appendingPathComponent(exeName))
+        if crypt > 0 {
+            InstallLog.shared.add("预检：主程序 \(exeName) cryptid=\(crypt) —— 未砸壳，不签（签了系统也拒装）")
+            throw LocalSignError.fairPlay(exeName)
+        }
+        InstallLog.shared.add("预检：主程序 \(exeName) \(crypt == 0 ? "未加密，可重签" : "读不到 Mach-O，跳过加密检查")")
+
+        let root = app.deletingLastPathComponent().deletingLastPathComponent()
+        var hits: [URL] = []
+        if let en = fm.enumerator(at: root, includingPropertiesForKeys: nil) {
+            while let u = en.nextObject() as? URL {
+                let n = u.lastPathComponent
+                if n == "SC_Info" || n == "META-INF" { hits.append(u) }
+            }
+        }
+        var done: [String] = []
+        for u in hits {
+            do { try fm.removeItem(at: u); done.append(u.lastPathComponent) } catch { }
+        }
+        if done.isEmpty {
+            InstallLog.shared.add("预检：包内没有 SC_Info / META-INF")
+        } else {
+            InstallLog.shared.add("预检：已删除 \(done.joined(separator: "、"))（避免 installd sinf 校验失败，错误码 61）")
+        }
     }
 
     /// 打包成 IPA（流式 stored，几百 MB 不吃内存）。
