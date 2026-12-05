@@ -796,6 +796,11 @@ struct SignOptions {
     /// 「按证书适配」：把包调整成当前描述文件真正能装的形态（标识对齐 + 删扩展/Watch/设备限制）。
     /// 默认关闭；关闭时完全保留原包 Bundle ID。
     var adaptToProfile = false
+    /// 「保留原包名」：即使描述文件绑定固定 AppID，也不改包名——
+    /// 签名里写入描述文件自带的 entitlements（application-identifier 就是描述文件那个），
+    /// Info.plist 的 CFBundleIdentifier 保持原样。这样多个 App 各用各的包名，不会互相覆盖。
+    /// 默认开启；关掉则退回「把包名改成描述文件 AppID」的老做法。
+    var keepOriginalId = true
     var ipadFullScreen = false
     var removeURLTypes = false
     var removeProvision = false
@@ -963,8 +968,12 @@ final class LocalSigner {
         // 开关存在 UserDefaults，一键安装和签名面板两条路都认，避免面板设置传不到快捷安装。
         let origBid = options.bundleId
         let adaptOn = options.adaptToProfile || UserDefaults.standard.bool(forKey: "yxq.adaptToProfile")
+        // 「保留原包名」默认开：签名里只写描述文件自带的 entitlements，Info.plist 的包 id 一个字不动。
+        // 这是轻松签 / 嗨签的做法——同一本证书签多个 App，各自包名不变，不会互相覆盖。
+        let keepOrig = options.modifyOnly ? false : (UserDefaults.standard.object(forKey: "yxq.keepOriginalId") == nil ? true : UserDefaults.standard.bool(forKey: "yxq.keepOriginalId"))
         if !options.modifyOnly {
             InstallLog.shared.add("按证书适配：\(adaptOn ? "开" : "关")")
+            InstallLog.shared.add("保留原包名：\(keepOrig ? "开（包 id 不改，签名标识用描述文件的）" : "关（会把包名改成描述文件 AppID）")")
         }
         if adaptOn, !options.modifyOnly, !pickedAppId.isEmpty {
             let body = pickedAppId.split(separator: ".").dropFirst().joined(separator: ".")
@@ -972,6 +981,9 @@ final class LocalSigner {
                 options.removeWatch = true
                 options.removeUISupported = true
                 InstallLog.shared.add("按证书适配：描述文件是通配 \(pickedAppId)，保留原包 id，只清 Watch 与设备限制")
+            } else if !body.isEmpty, keepOrig {
+                options.removeUISupported = true
+                InstallLog.shared.add("按证书适配：描述文件绑定 \(pickedAppId)；保留原包名，签名标识按描述文件写，扩展与 Watch 不动")
             } else if !body.isEmpty {
                 if options.bundleId != body {
                     InstallLog.shared.add("按证书适配：应用标识 \(options.bundleId.isEmpty ? "原包 id" : options.bundleId) → \(body)")
@@ -1080,6 +1092,21 @@ final class LocalSigner {
             }
 
             // 真正签名（zsign 静态库在设备内跑）
+            // 保留原包名时，描述文件不会被引擎自动写进包里（引擎只在「描述文件 AppID 以包 id 结尾」时写），
+            // 必须在签名、生成 CodeResources 之前自己放好，否则系统校验「缺 embedded.mobileprovision」直接拒装。
+            if keepOrig, !provData.isEmpty {
+                var n = 0
+                let fm2 = FileManager.default
+                if (try? provData.write(to: app.appendingPathComponent("embedded.mobileprovision"))) != nil { n += 1 }
+                if let en = fm2.enumerator(at: app, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
+                    for case let u as URL in en {
+                        let ext = u.pathExtension.lowercased()
+                        guard ext == "appex" || (ext == "app" && u.path != app.path) else { continue }
+                        if (try? provData.write(to: u.appendingPathComponent("embedded.mobileprovision"))) != nil { n += 1 }
+                    }
+                }
+                InstallLog.shared.add("保留原包名：已把描述文件写进 \(n) 个包（主程序 + 扩展），包 id 保持原样")
+            }
             let removeNames = options.removedInstallNames.joined(separator: "\n")
             let code = yxq_sign(app.path,
                                p12, password, prov,
@@ -1091,7 +1118,7 @@ final class LocalSigner {
                                options.removeWatch ? 1 : 0,
                                options.removeUISupported ? 1 : 0,
                                options.enableDocs ? 1 : 0,
-                               options.removeProvision ? 1 : 0)
+                               keepOrig ? 0 : (options.removeProvision ? 1 : 0))
             // 签名引擎自己的输出以前只在失败时才看，成功时全丢了。
             // 现在无论成败都把末尾若干行记进运行日志，便于核对它到底签了哪些东西。
             let ztxt = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
