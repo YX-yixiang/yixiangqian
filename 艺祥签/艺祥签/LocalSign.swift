@@ -880,9 +880,15 @@ struct BundlePlugin: Identifiable, Hashable {
 /// 解包工作区：导入 IPA / 下载 IPA 完成时就解包好放在这里，签名、改包都直接复用，
 /// 不再每次点签名才现场解压（轻松签、LC 都是这个工作区模型）。
 enum WorkspaceCache {
+    /// 1.7.0 修了解包丢权限 / 丢符号链接，1.7.0 之前解好的工作区是坏的，
+    /// 换命名空间让它们全部失效，顺手把旧目录删掉腾空间。
     static var root: URL {
-        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("yxq-ws", isDirectory: true)
+        let c = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let old = c.appendingPathComponent("yxq-ws", isDirectory: true)
+        if FileManager.default.fileExists(atPath: old.path) {
+            try? FileManager.default.removeItem(at: old)
+        }
+        return c.appendingPathComponent("yxq-ws2", isDirectory: true)
     }
 
     static func key(for ipa: URL) -> String {
@@ -955,6 +961,7 @@ final class LocalSigner {
         // 描述文件只授权一个标识时，主程序 id 必须等于它，扩展（PlugIns）签不了只能删——
         // 这是 iOS 的硬规则，不是选项。默认关闭，不打开就完全保留原包 id。
         // 开关存在 UserDefaults，一键安装和签名面板两条路都认，避免面板设置传不到快捷安装。
+        let origBid = options.bundleId
         let adaptOn = options.adaptToProfile || UserDefaults.standard.bool(forKey: "yxq.adaptToProfile")
         if !options.modifyOnly {
             InstallLog.shared.add("按证书适配：\(adaptOn ? "开" : "关")")
@@ -1018,6 +1025,21 @@ final class LocalSigner {
         }
         if options.multiOpen && !bidText.isEmpty { bidText += ".duokai" }
         let bid = bidText
+
+        // 固定 AppID 的证书只有一个「包名名额」：同一本证书签第二个 App，装上去会顶掉第一个。
+        // 这里把名额占用情况记下来并明确提示，避免用户不知不觉把已装的 App 覆盖掉。
+        if !provAppIdText.isEmpty, !provAppIdText.contains("*"), !bid.isEmpty {
+            let slotKey = "yxq.slot.\(provAppIdText)"
+            let nm = options.displayName.isEmpty ? ipa.deletingPathExtension().lastPathComponent : options.displayName
+            if let old = UserDefaults.standard.string(forKey: slotKey), !old.isEmpty {
+                let oldName = old.split(separator: "|").first.map(String.init) ?? old
+                let oldBid = old.split(separator: "|").dropFirst().first.map(String.init) ?? ""
+                if oldBid != origBid {
+                    InstallLog.shared.add("包名名额：这本证书只授权 \(provAppIdText) 一个包名，已被「\(oldName)」占用；装「\(nm)」会顶掉它。要两个同时装，需要通配描述文件的证书，或另换一本证书。")
+                }
+            }
+            UserDefaults.standard.set("\(nm)|\(origBid)", forKey: slotKey)
+        }
 
         let iconBox = IconPathBox()
         let result: LocalSignResult = try await Task.detached(priority: .userInitiated) { () -> LocalSignResult in
@@ -1981,7 +2003,31 @@ final class LocalSigner {
         let hasCS = names.contains { $0.hasSuffix("_CodeSignature/CodeResources") }
         InstallLog.shared.add("打包：流式 stored · 读回 \(names.count) 条 · Payload \(hasPayload ? "有" : "无") · Info.plist \(hasInfo ? "有" : "无") · CodeResources \(hasCS ? "有" : "无")")
         if hasPayload && hasInfo && hasCS && names.count > 1 { return true }
-        InstallLog.shared.add("打包失败：包结构不对（Payload/Info.plist/CodeResources 缺一不可），不递系统")
+        var miss: [String] = []
+        if !hasPayload { miss.append("Payload/") }
+        if !hasInfo { miss.append("Info.plist") }
+        if !hasCS { miss.append("_CodeSignature/CodeResources") }
+        if names.count <= 1 { miss.append("条目数只有 \(names.count)") }
+        InstallLog.shared.add("打包失败：缺 \(miss.joined(separator: "、"))，不递系统")
+        // 缺 CodeResources 基本都是签名引擎没真正签上，把 .app 根目录摊开看
+        if !hasCS {
+            let payload = dir.appendingPathComponent("Payload")
+            let apps = (try? FileManager.default.contentsOfDirectory(at: payload, includingPropertiesForKeys: nil, options: [])) ?? []
+            if let app = apps.first(where: { $0.pathExtension.lowercased() == "app" }) {
+                let rootItems = (try? FileManager.default.contentsOfDirectory(atPath: app.path)) ?? []
+                InstallLog.shared.add("打包失败现场：\(app.lastPathComponent) 根目录 \(rootItems.count) 项 → \(rootItems.prefix(24).joined(separator: " | "))")
+                let info = Self.readInfo(app)
+                var exe = app.lastPathComponent.replacingOccurrences(of: ".app", with: "")
+                if let d = try? Data(contentsOf: app.appendingPathComponent("Info.plist")),
+                   let any = try? PropertyListSerialization.propertyList(from: d, options: [], format: nil),
+                   let pl = any as? [String: Any],
+                   let e = pl["CFBundleExecutable"] as? String, !e.isEmpty { exe = e }
+                let exeURL = app.appendingPathComponent(exe)
+                let ok = FileManager.default.fileExists(atPath: exeURL.path)
+                let sz = ((try? FileManager.default.attributesOfItem(atPath: exeURL.path))?[.size] as? NSNumber)?.int64Value ?? 0
+                InstallLog.shared.add("打包失败现场：CFBundleExecutable=\(exe) · 文件\(ok ? "在" : "不在") · \(sz) 字节 · 包 id=\(info.bundleId)")
+            }
+        }
         return false
     }
     static func readInfo(_ app: URL) -> (bundleId: String, version: String, name: String) {
