@@ -995,6 +995,14 @@ final class LocalSigner {
             options.removeWatch = true
             options.removeUISupported = true
         }
+        // 机型白名单必须清掉，和「按证书适配」无关。
+        // App Store 按机型瘦身下来的 IPA 会带 UISupportedDevices，里面只列 dump 那台机的机型；
+        // 换一台手机装，系统在下载完校验阶段直接拒。LC 用同一本证书签出来能装的包里，这个键已经被删掉了。
+        // 1.7.0 开着适配（顺手清了这个键）能装，1.8.0 关着适配（没清）装不上 —— 差别很可能就在这里。
+        if !options.modifyOnly, !options.removeUISupported {
+            options.removeUISupported = true
+            InstallLog.shared.add("机型限制：已强制移除 UISupportedDevices（与 LC 能装的包一致）")
+        }
         if adaptOn, !options.modifyOnly, !pickedAppId.isEmpty {
             let body = provBody
             if body.contains("*") {
@@ -2011,6 +2019,20 @@ final class LocalSigner {
         }
 
         let root = app.deletingLastPathComponent().deletingLastPathComponent()
+        // 机型白名单现场：原包带哪些机型，决定了换机装会不会被系统直接拒。
+        if let d = try? Data(contentsOf: app.appendingPathComponent("Info.plist")),
+           let any = try? PropertyListSerialization.propertyList(from: d, options: [], format: nil),
+           let pl = any as? [String: Any] {
+            if let arr = pl["UISupportedDevices"] as? [String], !arr.isEmpty {
+                let head = arr.prefix(8).joined(separator: "、")
+                InstallLog.shared.add("预检：原包机型白名单 \(arr.count) 个：\(head)\(arr.count > 8 ? " …" : "")（签名时会清掉）")
+            } else {
+                InstallLog.shared.add("预检：原包没有机型白名单 UISupportedDevices")
+            }
+            if let mo = pl["MinimumOSVersion"] as? String, !mo.isEmpty {
+                InstallLog.shared.add("预检：原包最低系统 \(mo)")
+            }
+        }
         var hits: [URL] = []
         if let en = fm.enumerator(at: root, includingPropertiesForKeys: nil) {
             while let u = en.nextObject() as? URL {

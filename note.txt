@@ -5,14 +5,17 @@
 描述文件：和我们用的是同一份 RCDA5GTBQLE7B3YW8NKJOGUQ，19749 字节，AppID = 5D8JLV25B6.app.parsnip6330.badger9708。
 签名权限：44 项，application-identifier = 5D8JLV25B6.app.parsnip6330.badger9708，和包名不一致。
 签名证书：iPhone Distribution: Erkan Tunur (5D8JLV25B6)。
-结论：包名和 application-identifier 不一致确实能装，之前我说「系统一定拒装」是错的，这一版按 LC 的实际结构逐项对齐。
+结论：包名和 application-identifier 不一致确实能装，之前我说「系统一定拒装」是错的。这一版按 LC 的实际结构逐项对齐。
 
 【更新内容】
-1. 签名同时写 SHA1 与 SHA256 两份 CodeDirectory。LC 能装的包实测是双份（slot 0x0 是 SHA1，slot 0x1000 是 SHA256），我们之前只写 SHA256 一份，现在改成和它一致。
-2. IPA 打包改用 deflate 压缩。LC 的包 1477 条压缩 + 379 条 stored，我们之前全部 stored，458 MB 的包现在会压到 220 MB 左右，传输也快很多。
-3. 「保留原包名」的自动判定放宽：只要描述文件 AppID 与原包名不一致也允许保留（1.8.1 会自动改名），现在默认保留原包名，和 LC 一致；想改名再手动开「按证书适配」。
+1. 默认保留原包名。只要不手动打开「按证书适配」，包 id 一个字不改，多个 App 各自包名不变、不互相覆盖。面板里的开关改名为「保留原包名（优先于按证书适配）」。
+2. 签名同时写 SHA1 与 SHA256 两份 CodeDirectory。LC 能装的包实测是双份（slot 0x0 是 SHA1，slot 0x1000 是 SHA256），我们之前只写 SHA256 一份。
+3. IPA 打包改用 deflate 压缩。LC 的包 1477 条压缩 + 379 条 stored，我们之前全部 stored；458 MB 的包现在会压到 220 MB 左右，安装时传输也快很多。
+4. 预检新增两条现场日志：原包机型白名单 UISupportedDevices 有哪几个机型、原包最低系统版本。
 
 【修复内容】
-1. 预检不再删除 SC_Info / META-INF。LC 能装的包里这 87 项全都保留着，之前一律删掉是我们自己的猜测，反而让包结构和它不一致。
-2. 解包工作区换到 yxq-ws3 并清掉旧目录。旧工作区里的包已经被删过 SC_Info，必须重新解包才能拿到完整结构。
-3. 打包日志由「流式 stored」改为按实际压缩方式显示 deflate / stored。
+1. 强制移除 UISupportedDevices 机型白名单，不再依赖「按证书适配」开关。App Store 按机型瘦身下来的 IPA 只列 dump 那台机的机型，换一台手机装会在下载完校验阶段被系统直接拒。LC 能装的包里这个键已被删除；1.7.0 开着适配顺手清了它能装，1.8.0 关着适配没清就装不上——这是本次最可能的真正原因。
+2. 预检不再删除 SC_Info / META-INF。LC 能装的包里这 87 项全都保留着，之前一律删掉是我们自己的猜测，反而让包结构和它不一致。
+3. 解包工作区换到 yxq-ws3 并清掉旧目录。旧工作区里的包已经被删过 SC_Info，必须重新解包才能拿到完整结构。
+4. 「包名名额会顶掉前一个」的警告只在真的改了包名时才提示；保留原包名时各自 id 不同，不存在覆盖。
+5. 打包日志由固定「流式 stored」改为按实际压缩方式显示 deflate / stored。
