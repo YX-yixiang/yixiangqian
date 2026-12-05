@@ -751,6 +751,9 @@ struct SignOptions {
     var removePlugins = false
     var removeWatch = false
     var removeUISupported = false
+    /// 「按证书适配」：把包调整成当前描述文件真正能装的形态（标识对齐 + 删扩展/Watch/设备限制）。
+    /// 默认关闭；关闭时完全保留原包 Bundle ID。
+    var adaptToProfile = false
     var ipadFullScreen = false
     var removeURLTypes = false
     var removeProvision = false
@@ -888,6 +891,7 @@ final class LocalSigner {
     func sign(ipa: URL,
               cert: LocalCert?,
               options: SignOptions) async throws -> LocalSignResult {
+        var options = options
         let p12 = cert?.p12Resolved ?? ""
         var prov = cert?.provResolved ?? ""
         let password = cert?.password ?? ""
@@ -895,11 +899,39 @@ final class LocalSigner {
 
         // 同一本证书可能绑了多份描述文件（通配的 / 绑定具体 id 的）。
         // 按包的 Bundle ID 挑最合适的那份，别死抱着主那份 —— 之前只存一份，通配那份被覆盖掉了。
+        var pickedAppId = ""
         if let c = cert, !options.modifyOnly {
             let pick = await LocalCertStore.shared.bestProfile(c, bundleId: options.bundleId)
             if !pick.path.isEmpty {
                 prov = pick.path
+                pickedAppId = pick.appId
                 InstallLog.shared.add("描述文件候选 \(pick.total) 份 · 选中「\(pick.name.isEmpty ? "未命名" : pick.name)」AppID=\(pick.appId) · \(pick.how)")
+            }
+        }
+
+        // 「按证书适配」：用户主动打开时，把包调整成这本证书真正能装的形态。
+        // 描述文件只授权一个标识时，主程序 id 必须等于它，扩展（PlugIns）签不了只能删——
+        // 这是 iOS 的硬规则，不是选项。默认关闭，不打开就完全保留原包 id。
+        // 开关存在 UserDefaults，一键安装和签名面板两条路都认，避免面板设置传不到快捷安装。
+        let adaptOn = options.adaptToProfile || UserDefaults.standard.bool(forKey: "yxq.adaptToProfile")
+        if !options.modifyOnly {
+            InstallLog.shared.add("按证书适配：\(adaptOn ? "开" : "关")")
+        }
+        if adaptOn, !options.modifyOnly, !pickedAppId.isEmpty {
+            let body = pickedAppId.split(separator: ".").dropFirst().joined(separator: ".")
+            if body.contains("*") {
+                options.removeWatch = true
+                options.removeUISupported = true
+                InstallLog.shared.add("按证书适配：描述文件是通配 \(pickedAppId)，保留原包 id，只清 Watch 与设备限制")
+            } else if !body.isEmpty {
+                if options.bundleId != body {
+                    InstallLog.shared.add("按证书适配：应用标识 \(options.bundleId.isEmpty ? "原包 id" : options.bundleId) → \(body)")
+                    options.bundleId = body
+                }
+                options.removePlugins = true
+                options.removeWatch = true
+                options.removeUISupported = true
+                InstallLog.shared.add("按证书适配：已开启 删除Plugins / 删除Watch / 移除设备限制（描述文件只授权这一个标识，扩展签不出来）")
             }
         }
 

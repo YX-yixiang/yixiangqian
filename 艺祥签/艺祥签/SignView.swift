@@ -858,6 +858,13 @@ struct SignOptionsSheet: View {
                 rowDivider
                 toggleRow("删除跳转URL", isOn: $opt.removeURLTypes)
                 rowDivider
+                toggleRow("按证书适配（装不上时开）", isOn: Binding(
+                    get: { UserDefaults.standard.bool(forKey: "yxq.adaptToProfile") },
+                    set: { v in
+                        UserDefaults.standard.set(v, forKey: "yxq.adaptToProfile")
+                        opt.adaptToProfile = v
+                    }))
+                rowDivider
                 toggleRow("删除Plugins", isOn: $opt.removePlugins)
                 rowDivider
                 toggleRow("删除Watch", isOn: $opt.removeWatch)
