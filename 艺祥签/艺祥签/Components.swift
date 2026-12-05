@@ -455,6 +455,61 @@ struct ToastView: View {
     }
 }
 
+// MARK: - 提示浮层（盖在弹窗之上）
+
+/// SwiftUI 的 .sheet / .fullScreenCover 是独立呈现层，挂在根视图上的 overlay 会被弹窗整个盖住，
+/// 导致「报错提示要先把弹窗关掉才看得见」。这里把提示单独放进一个 alert 级别的 UIWindow，
+/// 不管当前开着哪个弹窗，提示都浮在最上面；窗口不接收触摸，不影响下面的操作。
+@MainActor
+final class ToastWindow {
+    static let shared = ToastWindow()
+    private var window: UIWindow?
+
+    func install(state: AppState) {
+        if window != nil { relayout(); return }
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive })
+            ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first
+        else { return }
+
+        let w = UIWindow(windowScene: scene)
+        w.windowLevel = UIWindow.Level(rawValue: UIWindow.Level.alert.rawValue + 1)
+        w.backgroundColor = .clear
+        w.isUserInteractionEnabled = false
+        let host = UIHostingController(rootView: ToastWindowRoot().environmentObject(state))
+        host.view.backgroundColor = .clear
+        host.view.isUserInteractionEnabled = false
+        w.rootViewController = host
+        w.frame = scene.coordinateSpace.bounds
+        w.isHidden = false
+        window = w
+    }
+
+    func relayout() {
+        guard let w = window, let scene = w.windowScene else { return }
+        w.frame = scene.coordinateSpace.bounds
+    }
+}
+
+private struct ToastWindowRoot: View {
+    @EnvironmentObject var state: AppState
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let toast = state.toast {
+                ToastView(toast: toast)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .padding(.top, 8)
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .animation(.spring(response: 0.35, dampingFraction: 0.8), value: state.toast?.id)
+        .allowsHitTesting(false)
+    }
+}
+
 // MARK: - 字段行
 
 struct InfoRow: View {

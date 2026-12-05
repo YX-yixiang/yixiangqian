@@ -794,73 +794,52 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// 拿到本机 UDID 后，自动从证书站拉 zip 并导入本机证书库。
-    /// zip 只在临时目录解压，导入后立刻删除；服务端不保存证书。
+    /// 拿到本机 UDID 后，自动把这台设备在各证书站的证书全部拉下来导入。
+    /// 以前只试 cert.suyunc.com / cer.ihyys.cn 两个站，且第一本成功就 return，
+    /// 所以一个 UDID 有几本都只会自动导入一本。现在走和「刷新拉取」同一条多本通道。
     private func autoImportCert(_ udid: String) async {
         let clean = udid.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard !clean.isEmpty, api.token != nil else { return }
-        let doneKey = "yxq.autoCert.\(clean)"
+        // 换 key：旧版只导入一本就把这个标记置了 true，沿用旧 key 会永远不再自动拉第二本
+        let doneKey = "yxq.autoCertAll.\(clean)"
         if UserDefaults.standard.bool(forKey: doneKey) { return }
 
-        let fm = FileManager.default
-        let zip = fm.temporaryDirectory.appendingPathComponent("autoCert-\(UUID().uuidString).zip")
-        defer { try? fm.removeItem(at: zip) }
-        var lastError: String?
-
-        for site in ["cert.suyunc.com", "cer.ihyys.cn"] {
-            do {
-                let (data, headers) = try await api.downloadData("/api/v1/cert/fetch",
-                                                                query: ["udid": clean, "site": site])
-
-                // 新版服务端直接返回证书 base64（JSON），不再打包 zip。
-                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let dataObj = obj["data"] as? [String: Any],
-                   let p12b64 = dataObj["p12"] as? String,
-                   let mpb64 = dataObj["mobileprovision"] as? String,
-                   let p12Data = Data(base64Encoded: p12b64),
-                   let mpData = Data(base64Encoded: mpb64) {
-                    let dir = fm.temporaryDirectory.appendingPathComponent("autoCert-\(UUID().uuidString)", isDirectory: true)
-                    try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-                    defer { try? fm.removeItem(at: dir) }
-                    let p12URL = dir.appendingPathComponent("cert.p12")
-                    let provURL = dir.appendingPathComponent("cert.mobileprovision")
-                    try p12Data.write(to: p12URL, options: .atomic)
-                    try mpData.write(to: provURL, options: .atomic)
-                    let password = (dataObj["password"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "1"
-                    let cert = try LocalCertStore.shared.importCert(p12: p12URL, prov: provURL, password: password.isEmpty ? "1" : password)
-                    UserDefaults.standard.set(true, forKey: doneKey)
-                    showToast(.init(text: "已自动导入证书：\(cert.name)", isError: false))
-                    return
+        do {
+            let list = try await api.pullCerts()
+            InstallLog.shared.add("自动拉取：服务端返回 \(list.count) 本")
+            var added = 0
+            var existed = 0
+            var failed = 0
+            for c in list {
+                let before = LocalCertStore.shared.items.count
+                InstallLog.shared.add("自动拉到：\(c.name) · 来源 \(c.source) · 到期 \(c.expireAt)")
+                do {
+                    _ = try LocalCertStore.shared.importPulled(c)
+                    if LocalCertStore.shared.items.count > before { added += 1 } else { existed += 1 }
+                } catch {
+                    failed += 1
+                    InstallLog.shared.add("自动入库失败：\(c.name) · \(error.localizedDescription)")
                 }
-
-                // 兼容旧服务端：返回 zip，解压后导入。
-                try data.write(to: zip, options: .atomic)
-                let dir = fm.temporaryDirectory.appendingPathComponent("autoCert-\(UUID().uuidString)", isDirectory: true)
-                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-                defer { try? fm.removeItem(at: dir) }
-                guard yxq_unzip(zip.path, dir.path) == 0 else { continue }
-
-                let files = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [])) ?? []
-                guard let p12 = files.first(where: { $0.pathExtension.lowercased() == "p12" }),
-                      let prov = files.first(where: { $0.pathExtension.lowercased() == "mobileprovision" }) else {
-                    continue
-                }
-                let password = (headers["X-Cert-P12-Password"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "1"
-                let cert = try LocalCertStore.shared.importCert(p12: p12, prov: prov, password: password.isEmpty ? "1" : password)
-                UserDefaults.standard.set(true, forKey: doneKey)
-                showToast(.init(text: "已自动导入证书：\(cert.name)", isError: false))
-                return
-            } catch {
-                // 该站没有记录或网络失败：继续试下一个证书站
-                lastError = error.localizedDescription
-                continue
             }
-        }
-
-        if let lastError, !lastError.isEmpty {
-            showToast(.init(text: "自动拉取证书失败：\(lastError)", isError: true))
-        } else {
-            showToast(.init(text: "证书站没有这台设备的证书，可到「证书」页手动导入", isError: true))
+            InstallLog.shared.add("自动拉取结果：新增 \(added) · 已存在/合并 \(existed) · 失败 \(failed)")
+            if added > 0 || existed > 0 {
+                UserDefaults.standard.set(true, forKey: doneKey)
+            }
+            if added > 0 {
+                var msg = "已自动导入 \(added) 本证书"
+                if existed > 0 { msg += "，\(existed) 本已存在" }
+                if failed > 0 { msg += "，\(failed) 本解析失败" }
+                showToast(.init(text: msg, isError: false))
+            } else if existed > 0 {
+                showToast(.init(text: "本机已有这 \(existed) 本证书", isError: false))
+            } else if failed > 0 {
+                showToast(.init(text: "拉到 \(failed) 本但都解析失败，看运行日志", isError: true))
+            } else {
+                showToast(.init(text: "证书站没有这台设备的证书，可到「证书」页手动导入", isError: true))
+            }
+        } catch {
+            InstallLog.shared.add("自动拉取失败：\(error.localizedDescription)")
+            showToast(.init(text: "自动拉取证书失败：\(error.localizedDescription)", isError: true))
         }
     }
 
@@ -895,9 +874,12 @@ final class AppState: ObservableObject {
     }
 
     func showToast(_ t: Toast) {
+        ToastWindow.shared.relayout()
         toast = t
+        // 报错文案更长，留久一点让人看完
+        let ns: UInt64 = t.isError ? 5_000_000_000 : 2_400_000_000
         Task {
-            try? await Task.sleep(nanoseconds: 2_400_000_000)
+            try? await Task.sleep(nanoseconds: ns)
             if toast?.id == t.id { toast = nil }
         }
     }

@@ -30,14 +30,7 @@ struct YixiangQianApp: App {
                     UdidFetcher.shared.save(udid, info: info)
                     state.showToast(.init(text: "已读取本机 UDID", isError: false))
                 }
-                .overlay(alignment: .top) {
-                    if let toast = state.toast {
-                        ToastView(toast: toast)
-                            .transition(.move(edge: .top).combined(with: .opacity))
-                            .padding(.top, 8)
-                    }
-                }
-                .animation(.spring(response: 0.35, dampingFraction: 0.8), value: state.toast?.id)
+                .onAppear { ToastWindow.shared.install(state: state) }
         }
     }
 

@@ -199,11 +199,22 @@ final class APIClient {
     /// 走裸请求：证书是 base64 大包，不能进缓存
     func pullCerts() async throws -> [PulledCert] {
         let req = try makeRequest("/api/v1/cert/pull", method: "GET", query: nil)
-        let (data, _) = try await URLSession.shared.data(for: req)
-        let env = try decoder.decode(APIEnvelope<PulledCertList>.self, from: data)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let http = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        let env: APIEnvelope<PulledCertList>
+        do {
+            env = try decoder.decode(APIEnvelope<PulledCertList>.self, from: data)
+        } catch {
+            // 以前这里只抛「格式异常」，看不出服务端到底说了什么
+            let head = String(data: data.prefix(400), encoding: .utf8) ?? "（非文本）"
+            InstallLog.shared.add("拉取证书解析失败：HTTP \(http) · 原文 \(head)")
+            throw APIError.server("服务端返回无法解析（HTTP \(http)）：\(head.prefix(140))")
+        }
         if env.code == 401 { throw APIError.unauthorized }
         if env.code != 0 {
-            throw APIError.server(env.msg.isEmpty ? "拉取证书失败（\(env.code)）" : env.msg)
+            let m = env.msg.isEmpty ? "拉取证书失败" : env.msg
+            InstallLog.shared.add("拉取证书被拒：HTTP \(http) · code \(env.code) · \(m)")
+            throw APIError.server("\(m)（HTTP \(http)·code \(env.code)）")
         }
         return env.data?.list ?? []
     }

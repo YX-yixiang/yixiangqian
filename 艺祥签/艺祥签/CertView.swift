@@ -126,6 +126,7 @@ struct CertView: View {
                 }
             } catch {
                 pulling = false
+                InstallLog.shared.add("刷新拉取失败：\(error.localizedDescription)")
                 state.showToast(.init(text: "拉取失败：\(error.localizedDescription)", isError: true))
             }
         }
