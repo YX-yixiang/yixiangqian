@@ -116,7 +116,10 @@ extern "C" int yxq_c_sign(const char *folder,
     string strPassword = password ? password : "";
 
     ZSignAsset zsa;
-    if (!zsa.Init(strCert, strPKey, strProv, strEntitle, strPassword, false, true, false)) {
+    // 第 7 个参数 bSHA256Only 传 false：同时写 SHA1 与 SHA256 两份 CodeDirectory。
+    // LC 用同一本证书签出来能装的包实测就是双份（slot 0x0 = SHA1，slot 0x1000 = SHA256），
+    // 之前传 true 只留 SHA256 一份，和它能装的包结构不一致。
+    if (!zsa.Init(strCert, strPKey, strProv, strEntitle, strPassword, false, false, false)) {
         return -10;
     }
 

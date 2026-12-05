@@ -885,15 +885,17 @@ struct BundlePlugin: Identifiable, Hashable {
 /// 解包工作区：导入 IPA / 下载 IPA 完成时就解包好放在这里，签名、改包都直接复用，
 /// 不再每次点签名才现场解压（轻松签、LC 都是这个工作区模型）。
 enum WorkspaceCache {
-    /// 1.7.0 修了解包丢权限 / 丢符号链接，1.7.0 之前解好的工作区是坏的，
-    /// 换命名空间让它们全部失效，顺手把旧目录删掉腾空间。
+    /// 1.7.0 修了解包丢权限 / 丢符号链接；1.8.2 起预检不再删 SC_Info / META-INF，
+    /// 旧工作区里的包已经被删过，换命名空间让它们全部失效，顺手把旧目录删掉腾空间。
     static var root: URL {
         let c = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        let old = c.appendingPathComponent("yxq-ws", isDirectory: true)
-        if FileManager.default.fileExists(atPath: old.path) {
-            try? FileManager.default.removeItem(at: old)
+        for name in ["yxq-ws", "yxq-ws2"] {
+            let old = c.appendingPathComponent(name, isDirectory: true)
+            if FileManager.default.fileExists(atPath: old.path) {
+                try? FileManager.default.removeItem(at: old)
+            }
         }
-        return c.appendingPathComponent("yxq-ws2", isDirectory: true)
+        return c.appendingPathComponent("yxq-ws3", isDirectory: true)
     }
 
     static func key(for ipa: URL) -> String {
@@ -968,22 +970,20 @@ final class LocalSigner {
         // 开关存在 UserDefaults，一键安装和签名面板两条路都认，避免面板设置传不到快捷安装。
         let origBid = options.bundleId
         let adaptOn = options.adaptToProfile || UserDefaults.standard.bool(forKey: "yxq.adaptToProfile")
-        // 「保留原包名」默认自动判定：描述文件是通配、或它的 AppID 正好等于原包名时，原包名一个字不动。
-        // 描述文件绑定的是别的固定 AppID 时，保留原包名会被系统按 application-identifier 校验拒装
-        // （1.8.0 实测两次都失败），这时自动改用描述文件的 AppID，保证能装上。
-        // 想强行不改名做验证，把面板里的「强行保留原包名」打开。
+        // 「保留原包名」默认开。实测证据：LC 用同一本证书签出来的小红书，包名 com.xingin.discover 一个字没改，
+        // 签名里的 application-identifier 仍是 5D8JLV25B6.app.parsnip6330.badger9708，两者不一致照样能装。
+        // 所以默认不改包名（多个 App 各自包名不变、不互相覆盖）；只有显式打开「按证书适配」才把包名改成描述文件的 AppID。
         let forceKeep = UserDefaults.standard.bool(forKey: "yxq.forceKeepOriginalId")
         let provBody = pickedAppId.split(separator: ".").dropFirst().joined(separator: ".")
         let provWildcard = provBody.contains("*")
         let origId = options.bundleId
-        let autoKeep = provBody.isEmpty || provWildcard || (!origId.isEmpty && provBody == origId)
-        let keepOrig = options.modifyOnly ? false : (autoKeep || forceKeep)
+        let keepOrig = options.modifyOnly ? false : (!adaptOn || forceKeep)
         if !options.modifyOnly {
             InstallLog.shared.add("按证书适配：\(adaptOn ? "开" : "关")")
             if keepOrig {
-                InstallLog.shared.add("保留原包名：开（\(provWildcard ? "描述文件通配" : (autoKeep ? "AppID 与原包名一致" : "用户强行指定"))，包 id 不改）")
+                InstallLog.shared.add("保留原包名：开（包 id 保持 \(origId.isEmpty ? "原样" : origId)，签名标识用描述文件的 \(pickedAppId)）")
             } else {
-                InstallLog.shared.add("保留原包名：自动关闭（描述文件只授权 \(pickedAppId)，与原包名 \(origId.isEmpty ? "未知" : origId) 不同，不改名系统会拒装）")
+                InstallLog.shared.add("保留原包名：关（按证书适配已开，包名会改成描述文件的 AppID）")
             }
         }
         if !options.modifyOnly, !keepOrig, !provBody.isEmpty, !provWildcard {
@@ -1044,16 +1044,16 @@ final class LocalSigner {
                 let suffix = prof.appId.split(separator: ".").dropFirst().joined(separator: ".")
                 InstallLog.shared.add("描述文件 AppID=\(prof.appId)\(wildcard ? "（通配）" : "") · 包 id 保持原样")
                 if !wildcard, !suffix.isEmpty, !bidText.isEmpty, bidText != suffix {
-                    InstallLog.shared.add("注意：描述文件不是通配且绑定 \(suffix)，包 id 是 \(bidText)，系统可能会拒装")
+                    InstallLog.shared.add("说明：描述文件绑定 \(suffix)，包 id 是 \(bidText)，两者不同。LC 实测同样情况可以装，签名标识按描述文件写即可")
                 }
             }
         }
         if options.multiOpen && !bidText.isEmpty { bidText += ".duokai" }
         let bid = bidText
 
-        // 固定 AppID 的证书只有一个「包名名额」：同一本证书签第二个 App，装上去会顶掉第一个。
-        // 这里把名额占用情况记下来并明确提示，避免用户不知不觉把已装的 App 覆盖掉。
-        if !provAppIdText.isEmpty, !provAppIdText.contains("*"), !bid.isEmpty {
+        // 只有真的把包名改成描述文件 AppID 时才存在「一个包名名额」的问题：
+        // 同一本证书签第二个 App 会顶掉第一个。保留原包名时各自 id 不同，不会互相覆盖。
+        if !keepOrig, !provAppIdText.isEmpty, !provAppIdText.contains("*"), !bid.isEmpty {
             let slotKey = "yxq.slot.\(provAppIdText)"
             let nm = options.displayName.isEmpty ? ipa.deletingPathExtension().lastPathComponent : options.displayName
             if let old = UserDefaults.standard.string(forKey: slotKey), !old.isEmpty {
@@ -1207,7 +1207,7 @@ final class LocalSigner {
         if !provAppIdText.isEmpty {
             let wildcard = provAppIdText.contains("*")
             let matched = wildcard || provAppIdText.hasSuffix(result.bundleId)
-            InstallLog.shared.add("描述文件 AppID=\(provAppIdText) · 包 id=\(result.bundleId) \(matched ? "匹配" : "不匹配，系统会拒装")")
+            InstallLog.shared.add("描述文件 AppID=\(provAppIdText) · 包 id=\(result.bundleId) \(matched ? "匹配" : "不同（保留原包名，签名标识按描述文件写）")")
         }
 
         // 给产物写一份同名 .json 元信息，列表里直接读，不用解包
@@ -2019,14 +2019,14 @@ final class LocalSigner {
             }
         }
         var done: [String] = []
-        for u in hits {
-            do { try fm.removeItem(at: u); done.append(u.lastPathComponent) } catch { }
-        }
-        if done.isEmpty {
+        // 实测对照：LC 用同一本证书签出来的小红书，包里 SC_Info / META-INF 一共 87 条全都保留着，照样能装。
+        // 之前一律删掉是我们自己的猜测，反而让包结构和 LC 不一致。这里改成只统计不删。
+        if hits.isEmpty {
             InstallLog.shared.add("预检：包内没有 SC_Info / META-INF")
         } else {
-            InstallLog.shared.add("预检：已删除 \(done.joined(separator: "、"))（避免 installd sinf 校验失败，错误码 61）")
+            InstallLog.shared.add("预检：保留 SC_Info / META-INF 共 \(hits.count) 项（与 LC 实测能装的包一致，不再删除）")
         }
+        _ = done
     }
 
     /// 打包成 IPA（流式 stored，几百 MB 不吃内存）。
@@ -2044,7 +2044,7 @@ final class LocalSigner {
         let hasPayload = names.contains { $0.hasPrefix("Payload/") }
         let hasInfo = names.contains { $0.hasPrefix("Payload/") && $0.hasSuffix(".app/Info.plist") }
         let hasCS = names.contains { $0.hasSuffix("_CodeSignature/CodeResources") }
-        InstallLog.shared.add("打包：流式 stored · 读回 \(names.count) 条 · Payload \(hasPayload ? "有" : "无") · Info.plist \(hasInfo ? "有" : "无") · CodeResources \(hasCS ? "有" : "无")")
+        InstallLog.shared.add("打包：流式 \(level > 0 ? "deflate" : "stored") · 读回 \(names.count) 条 · Payload \(hasPayload ? "有" : "无") · Info.plist \(hasInfo ? "有" : "无") · CodeResources \(hasCS ? "有" : "无")")
         if hasPayload && hasInfo && hasCS && names.count > 1 { return true }
         var miss: [String] = []
         if !hasPayload { miss.append("Payload/") }

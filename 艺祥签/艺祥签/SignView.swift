@@ -865,7 +865,7 @@ struct SignOptionsSheet: View {
                         opt.adaptToProfile = v
                     }))
                 rowDivider
-                toggleRow("强行保留原包名（可能装不上）", isOn: Binding(
+                toggleRow("保留原包名（优先于按证书适配）", isOn: Binding(
                     get: { UserDefaults.standard.bool(forKey: "yxq.forceKeepOriginalId") },
                     set: { v in
                         UserDefaults.standard.set(v, forKey: "yxq.forceKeepOriginalId")

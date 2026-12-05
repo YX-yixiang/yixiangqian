@@ -286,9 +286,53 @@ func yxq_zip_list(_ zipPath: String) -> String {
 /// 无压缩 ZIP（stored）：流式写盘。几百 MB、上万条目的包也不会把内存吃爆。
 /// 旧实现是「每个文件整包读进内存 + 整份 zip 拼在一个 Data 里」，446MB 的小红书直接把条目丢掉，
 /// 打出来的 IPA iOS 读不了 —— 「装完图标消失」就是这么来的。
+/// 把一个文件压成 raw deflate（RFC1951，不带 zlib 头），写到 dst，返回压缩后字节数。
+/// 用 Compression 框架的 COMPRESSION_ZLIB —— 它产出的就是 ZIP method 8 需要的裸 deflate。
+/// 全程 1MB 进 / 64KB 出流式处理，几百 MB 的主程序也不吃内存。
+private func yxq_deflate_file(_ src: URL, _ dst: URL) -> UInt64? {
+    let fm = FileManager.default
+    fm.createFile(atPath: dst.path, contents: nil, attributes: nil)
+    guard let inH = try? FileHandle(forReadingFrom: src),
+          let outH = try? FileHandle(forWritingTo: dst) else { return nil }
+    defer { try? inH.close(); try? outH.close() }
+
+    let srcCap = 1 << 20
+    let dstCap = 1 << 16
+    let srcBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: srcCap)
+    let dstBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: dstCap)
+    defer { srcBuf.deallocate(); dstBuf.deallocate() }
+
+    var stream = compression_stream(dst_ptr: dstBuf, dst_size: dstCap,
+                                    src_ptr: UnsafePointer(srcBuf), src_size: 0, state: nil)
+    guard compression_stream_init(&stream, COMPRESSION_STREAM_ENCODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else { return nil }
+    defer { compression_stream_destroy(&stream) }
+
+    var total: UInt64 = 0
+    while true {
+        let chunk = inH.readData(ofLength: srcCap)
+        let eof = chunk.isEmpty
+        if !chunk.isEmpty { chunk.copyBytes(to: srcBuf, count: chunk.count) }
+        stream.src_ptr = UnsafePointer(srcBuf)
+        stream.src_size = chunk.count
+        repeat {
+            stream.dst_ptr = dstBuf
+            stream.dst_size = dstCap
+            let st = compression_stream_process(&stream, eof ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0)
+            if st == COMPRESSION_STATUS_ERROR { return nil }
+            let produced = dstCap - stream.dst_size
+            if produced > 0 {
+                outH.write(Data(bytes: dstBuf, count: produced))
+                total += UInt64(produced)
+            }
+            if st == COMPRESSION_STATUS_END { break }
+        } while stream.src_size > 0 || stream.dst_size == 0
+        if eof { break }
+    }
+    return total
+}
+
 @discardableResult
 func yxq_zip_stream(_ baseDir: String, _ outIpa: String, _ level: Int32) -> Int32 {
-    _ = level
     let fm = FileManager.default
     let base = URL(fileURLWithPath: baseDir, isDirectory: true)
     guard let en = fm.enumerator(at: base, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else { return -1 }
@@ -363,17 +407,32 @@ func yxq_zip_stream(_ baseDir: String, _ outIpa: String, _ level: Int32) -> Int3
         }
 
         let localOffset = offset
-        let big = size > 0xFFFF_FFFE || localOffset > 0xFFFF_FFFE
+        // 压缩：LC 实测能装的包用的是 deflate（method 8），我们之前一律 stored，这里对齐。
+        // 先压到临时文件拿到压缩后长度，再写头，避免用 data descriptor。
+        var method: UInt16 = 0
+        var compSize = size
+        var defTmp: URL?
+        if !isLink, !item.isDir, size > 0, level > 0 {
+            let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("yxq-def-" + UUID().uuidString)
+            if let n = yxq_deflate_file(item.url, tmp), n > 0, n < size {
+                method = 8
+                compSize = n
+                defTmp = tmp
+            } else {
+                try? fm.removeItem(at: tmp)
+            }
+        }
+        let big = size > 0xFFFF_FFFE || compSize > 0xFFFF_FFFE || localOffset > 0xFFFF_FFFE
         var extraLocal = Data()
         if big {
             extraLocal.append(u16: 0x0001); extraLocal.append(u16: 16)
-            extraLocal.append(u64: size); extraLocal.append(u64: size)
+            extraLocal.append(u64: size); extraLocal.append(u64: compSize)
         }
         var lh = Data([0x50, 0x4B, 0x03, 0x04])
-        lh.append(u16: big ? 45 : 20); lh.append(u16: flag); lh.append(u16: 0)
+        lh.append(u16: big ? 45 : 20); lh.append(u16: flag); lh.append(u16: method)
         lh.append(u16: 0); lh.append(u16: 0x21)
         lh.append(u32: crc)
-        lh.append(u32: big ? 0xFFFF_FFFF : UInt32(size))
+        lh.append(u32: big ? 0xFFFF_FFFF : UInt32(compSize))
         lh.append(u32: big ? 0xFFFF_FFFF : UInt32(size))
         lh.append(u16: UInt16(nameData.count)); lh.append(u16: UInt16(extraLocal.count))
         lh.append(nameData); lh.append(extraLocal)
@@ -381,6 +440,19 @@ func yxq_zip_stream(_ baseDir: String, _ outIpa: String, _ level: Int32) -> Int3
 
         if let linkTarget {
             write(linkTarget)
+        } else if let defTmp {
+            if let dh = try? FileHandle(forReadingFrom: defTmp) {
+                while true {
+                    let chunk = dh.readData(ofLength: 1 << 20)
+                    if chunk.isEmpty { break }
+                    write(chunk)
+                }
+                try? dh.close()
+            } else {
+                failed = true
+            }
+            try? fm.removeItem(at: defTmp)
+            if let src { try? src.close() }
         } else if let src {
             while true {
                 let chunk = src.readData(ofLength: 1 << 20)
@@ -393,13 +465,13 @@ func yxq_zip_stream(_ baseDir: String, _ outIpa: String, _ level: Int32) -> Int3
         var extraCentral = Data()
         if big {
             extraCentral.append(u16: 0x0001); extraCentral.append(u16: 24)
-            extraCentral.append(u64: size); extraCentral.append(u64: size); extraCentral.append(u64: localOffset)
+            extraCentral.append(u64: size); extraCentral.append(u64: compSize); extraCentral.append(u64: localOffset)
         }
         var ch = Data([0x50, 0x4B, 0x01, 0x02])
-        ch.append(u16: 0x031E); ch.append(u16: big ? 45 : 20); ch.append(u16: flag); ch.append(u16: 0)
+        ch.append(u16: 0x031E); ch.append(u16: big ? 45 : 20); ch.append(u16: flag); ch.append(u16: method)
         ch.append(u16: 0); ch.append(u16: 0x21)
         ch.append(u32: crc)
-        ch.append(u32: big ? 0xFFFF_FFFF : UInt32(size))
+        ch.append(u32: big ? 0xFFFF_FFFF : UInt32(compSize))
         ch.append(u32: big ? 0xFFFF_FFFF : UInt32(size))
         ch.append(u16: UInt16(nameData.count)); ch.append(u16: UInt16(extraCentral.count))
         // 中央目录固定头必须正好 46 字节：commentLen(32) diskStart(34) internalAttr(36) externalAttr(38) localOffset(42)
