@@ -1094,15 +1094,18 @@ final class LocalSigner {
             // 真正签名（zsign 静态库在设备内跑）
             // 保留原包名时，描述文件不会被引擎自动写进包里（引擎只在「描述文件 AppID 以包 id 结尾」时写），
             // 必须在签名、生成 CodeResources 之前自己放好，否则系统校验「缺 embedded.mobileprovision」直接拒装。
-            if keepOrig, !provData.isEmpty {
+            if keepOrig {
+                let provBytes = (try? Data(contentsOf: URL(fileURLWithPath: prov))) ?? Data()
                 var n = 0
-                let fm2 = FileManager.default
-                if (try? provData.write(to: app.appendingPathComponent("embedded.mobileprovision"))) != nil { n += 1 }
-                if let en = fm2.enumerator(at: app, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
-                    for case let u as URL in en {
-                        let ext = u.pathExtension.lowercased()
-                        guard ext == "appex" || (ext == "app" && u.path != app.path) else { continue }
-                        if (try? provData.write(to: u.appendingPathComponent("embedded.mobileprovision"))) != nil { n += 1 }
+                if !provBytes.isEmpty {
+                    let fm2 = FileManager.default
+                    if (try? provBytes.write(to: app.appendingPathComponent("embedded.mobileprovision"))) != nil { n += 1 }
+                    if let en = fm2.enumerator(at: app, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
+                        for case let u as URL in en {
+                            let ext = u.pathExtension.lowercased()
+                            guard ext == "appex" || (ext == "app" && u.path != app.path) else { continue }
+                            if (try? provBytes.write(to: u.appendingPathComponent("embedded.mobileprovision"))) != nil { n += 1 }
+                        }
                     }
                 }
                 InstallLog.shared.add("保留原包名：已把描述文件写进 \(n) 个包（主程序 + 扩展），包 id 保持原样")
