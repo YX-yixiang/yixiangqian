@@ -968,15 +968,35 @@ final class LocalSigner {
         // 开关存在 UserDefaults，一键安装和签名面板两条路都认，避免面板设置传不到快捷安装。
         let origBid = options.bundleId
         let adaptOn = options.adaptToProfile || UserDefaults.standard.bool(forKey: "yxq.adaptToProfile")
-        // 「保留原包名」默认开：签名里只写描述文件自带的 entitlements，Info.plist 的包 id 一个字不动。
-        // 这是轻松签 / 嗨签的做法——同一本证书签多个 App，各自包名不变，不会互相覆盖。
-        let keepOrig = options.modifyOnly ? false : (UserDefaults.standard.object(forKey: "yxq.keepOriginalId") == nil ? true : UserDefaults.standard.bool(forKey: "yxq.keepOriginalId"))
+        // 「保留原包名」默认自动判定：描述文件是通配、或它的 AppID 正好等于原包名时，原包名一个字不动。
+        // 描述文件绑定的是别的固定 AppID 时，保留原包名会被系统按 application-identifier 校验拒装
+        // （1.8.0 实测两次都失败），这时自动改用描述文件的 AppID，保证能装上。
+        // 想强行不改名做验证，把面板里的「强行保留原包名」打开。
+        let forceKeep = UserDefaults.standard.bool(forKey: "yxq.forceKeepOriginalId")
+        let provBody = pickedAppId.split(separator: ".").dropFirst().joined(separator: ".")
+        let provWildcard = provBody.contains("*")
+        let origId = options.bundleId
+        let autoKeep = provBody.isEmpty || provWildcard || (!origId.isEmpty && provBody == origId)
+        let keepOrig = options.modifyOnly ? false : (autoKeep || forceKeep)
         if !options.modifyOnly {
             InstallLog.shared.add("按证书适配：\(adaptOn ? "开" : "关")")
-            InstallLog.shared.add("保留原包名：\(keepOrig ? "开（包 id 不改，签名标识用描述文件的）" : "关（会把包名改成描述文件 AppID）")")
+            if keepOrig {
+                InstallLog.shared.add("保留原包名：开（\(provWildcard ? "描述文件通配" : (autoKeep ? "AppID 与原包名一致" : "用户强行指定"))，包 id 不改）")
+            } else {
+                InstallLog.shared.add("保留原包名：自动关闭（描述文件只授权 \(pickedAppId)，与原包名 \(origId.isEmpty ? "未知" : origId) 不同，不改名系统会拒装）")
+            }
+        }
+        if !options.modifyOnly, !keepOrig, !provBody.isEmpty, !provWildcard {
+            if options.bundleId != provBody {
+                InstallLog.shared.add("包名对齐：\(options.bundleId.isEmpty ? "原包 id" : options.bundleId) → \(provBody)")
+                options.bundleId = provBody
+            }
+            options.removePlugins = true
+            options.removeWatch = true
+            options.removeUISupported = true
         }
         if adaptOn, !options.modifyOnly, !pickedAppId.isEmpty {
-            let body = pickedAppId.split(separator: ".").dropFirst().joined(separator: ".")
+            let body = provBody
             if body.contains("*") {
                 options.removeWatch = true
                 options.removeUISupported = true
@@ -985,13 +1005,6 @@ final class LocalSigner {
                 options.removeUISupported = true
                 InstallLog.shared.add("按证书适配：描述文件绑定 \(pickedAppId)；保留原包名，签名标识按描述文件写，扩展与 Watch 不动")
             } else if !body.isEmpty {
-                if options.bundleId != body {
-                    InstallLog.shared.add("按证书适配：应用标识 \(options.bundleId.isEmpty ? "原包 id" : options.bundleId) → \(body)")
-                    options.bundleId = body
-                }
-                options.removePlugins = true
-                options.removeWatch = true
-                options.removeUISupported = true
                 InstallLog.shared.add("按证书适配：已开启 删除Plugins / 删除Watch / 移除设备限制（描述文件只授权这一个标识，扩展签不出来）")
             }
         }

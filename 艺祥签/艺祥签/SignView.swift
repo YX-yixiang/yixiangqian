@@ -865,6 +865,12 @@ struct SignOptionsSheet: View {
                         opt.adaptToProfile = v
                     }))
                 rowDivider
+                toggleRow("强行保留原包名（可能装不上）", isOn: Binding(
+                    get: { UserDefaults.standard.bool(forKey: "yxq.forceKeepOriginalId") },
+                    set: { v in
+                        UserDefaults.standard.set(v, forKey: "yxq.forceKeepOriginalId")
+                    }))
+                rowDivider
                 toggleRow("删除Plugins", isOn: $opt.removePlugins)
                 rowDivider
                 toggleRow("删除Watch", isOn: $opt.removeWatch)
