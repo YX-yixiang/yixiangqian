@@ -1189,6 +1189,8 @@ final class LocalSigner {
                 InstallLog.shared.add("签名权限：主程序里读不到代码签名 entitlements（异常）")
             }
 
+            Self.auditSigned(app, exe: exeName2)
+
             guard Self.pack(unpack, out, level: Int32(options.zipLevel)) else { throw LocalSignError.zip }
 
             let info = Self.readInfo(app)
@@ -1996,6 +1998,115 @@ final class LocalSigner {
             return (try? PropertyListSerialization.propertyList(from: xml, options: [], format: nil)) as? [String: Any]
         }
         return nil
+    }
+
+    /// 签名产物结构自检：把「LC 能装的包」里我逐项核对过的那几个字段全打出来，
+    /// 出问题时只看日志就能和参照包对齐，不用把几百 MB 的 IPA 导出来回传。
+    /// 参照值（LC 实测能装的小红书包）：CD 两份 hashType=1/2、ident=com.xingin.discover、
+    /// CodeResources files=1438 files2=1436、主程序 0755、UISupportedDevices 已删。
+    static func auditSigned(_ app: URL, exe: String) {
+        let fm = FileManager.default
+        // 1. Info.plist 现场
+        if let d = try? Data(contentsOf: app.appendingPathComponent("Info.plist")),
+           let any = try? PropertyListSerialization.propertyList(from: d, options: [], format: nil),
+           let pl = any as? [String: Any] {
+            let bid = pl["CFBundleIdentifier"] as? String ?? "无"
+            let usd = (pl["UISupportedDevices"] as? [String])?.count ?? 0
+            let mo = pl["MinimumOSVersion"] as? String ?? "无"
+            InstallLog.shared.add("产物 Info.plist：包 id=\(bid) · 机型白名单 \(usd == 0 ? "已清空" : "仍有 \(usd) 个（异常）") · 最低系统 \(mo)")
+        }
+        // 2. CodeResources 计数
+        let cs = app.appendingPathComponent("_CodeSignature/CodeResources")
+        if let d = try? Data(contentsOf: cs),
+           let any = try? PropertyListSerialization.propertyList(from: d, options: [], format: nil),
+           let pl = any as? [String: Any] {
+            let f1 = (pl["files"] as? [String: Any])?.count ?? 0
+            let f2 = (pl["files2"] as? [String: Any])?.count ?? 0
+            let hasProv = (pl["files"] as? [String: Any])?["embedded.mobileprovision"] != nil
+            InstallLog.shared.add("产物 CodeResources：files=\(f1) · files2=\(f2) · 描述文件\(hasProv ? "已纳入哈希" : "未纳入哈希（异常）")")
+        } else {
+            InstallLog.shared.add("产物 CodeResources：读不到（异常）")
+        }
+        // 3. 主程序权限位
+        let exeURL = app.appendingPathComponent(exe)
+        let perm = ((try? fm.attributesOfItem(atPath: exeURL.path))?[.posixPermissions] as? NSNumber)?.intValue ?? -1
+        InstallLog.shared.add("产物主程序：\(exe) 权限 \(perm < 0 ? "读不到" : String(format: "%o", perm))\(perm >= 0 && (perm & 0o111) == 0 ? "（丢了可执行位，异常）" : "")")
+        // 4. 代码签名 SuperBlob 结构
+        guard let fh = try? FileHandle(forReadingFrom: exeURL) else { return }
+        defer { try? fh.close() }
+        func rd(_ off: UInt64, _ n: Int) -> [UInt8] {
+            try? fh.seek(toOffset: off)
+            return [UInt8]((try? fh.read(upToCount: n)) ?? Data())
+        }
+        func le(_ b: [UInt8], _ i: Int) -> UInt32 {
+            guard i >= 0, i + 4 <= b.count else { return 0 }
+            return UInt32(b[i]) | (UInt32(b[i+1]) << 8) | (UInt32(b[i+2]) << 16) | (UInt32(b[i+3]) << 24)
+        }
+        func be(_ b: [UInt8], _ i: Int) -> UInt32 {
+            guard i >= 0, i + 4 <= b.count else { return 0 }
+            return (UInt32(b[i]) << 24) | (UInt32(b[i+1]) << 16) | (UInt32(b[i+2]) << 8) | UInt32(b[i+3])
+        }
+        let head = rd(0, 4096)
+        guard head.count >= 32 else { return }
+        var slice: UInt64 = 0
+        let mb = be(head, 0)
+        if mb == 0xCAFE_BABE || mb == 0xCAFE_BABF {
+            let n = Int(be(head, 4)); let is64 = mb == 0xCAFE_BABF; let st = is64 ? 32 : 20
+            var best: UInt64 = 0
+            for i in 0..<max(0, min(n, 32)) {
+                let p = 8 + i * st
+                guard p + st <= head.count else { break }
+                let off = is64 ? (UInt64(be(head, p + 8)) << 32) | UInt64(be(head, p + 12)) : UInt64(be(head, p + 8))
+                if best == 0 { best = off }
+                if be(head, p) == 0x0100_000C { best = off; break }
+            }
+            guard best > 0 else { return }
+            slice = best
+        }
+        let mh = rd(slice, 1 << 20)
+        guard mh.count >= 32 else { return }
+        let m = le(mh, 0)
+        let hs = m == 0xFEED_FACF ? 32 : (m == 0xFEED_FACE ? 28 : 0)
+        guard hs > 0 else { return }
+        var p = hs
+        var sigOff: UInt64 = 0
+        var sigLen = 0
+        for _ in 0..<max(0, min(Int(le(mh, 16)), 4096)) {
+            guard p + 8 <= mh.count else { break }
+            let cmd = le(mh, p); let sz = Int(le(mh, p + 4))
+            if sz <= 0 { break }
+            if cmd == 0x1D, p + 16 <= mh.count {
+                sigOff = slice + UInt64(le(mh, p + 8)); sigLen = Int(le(mh, p + 12)); break
+            }
+            p += sz
+        }
+        guard sigOff > 0, sigLen > 12 else {
+            InstallLog.shared.add("产物签名段：没有 LC_CODE_SIGNATURE（异常）")
+            return
+        }
+        let sb = rd(sigOff, min(sigLen, 8 << 20))
+        guard sb.count >= 12, be(sb, 0) == 0xFADE_0CC0 else { return }
+        let n = Int(be(sb, 8))
+        var cds: [String] = []
+        var slots: [String] = []
+        var ident = "无"
+        for i in 0..<max(0, min(n, 64)) {
+            let q = 12 + i * 8
+            guard q + 8 <= sb.count else { break }
+            let typ = be(sb, q); let off = Int(be(sb, q + 4))
+            slots.append(String(format: "0x%x", typ))
+            guard off + 40 <= sb.count else { continue }
+            if be(sb, off) == 0xFADE_0C02 {
+                let ht = sb[off + 37]
+                cds.append("hashType=\(ht)")
+                let io = Int(be(sb, off + 20))
+                if io > 0, io < sb.count - off {
+                    let sub = Array(sb[(off + io)...])
+                    if let z = sub.firstIndex(of: 0) { ident = String(decoding: sub[0..<z], as: UTF8.self) }
+                }
+            }
+        }
+        InstallLog.shared.add("产物签名段：SuperBlob \(n) 槽 [\(slots.joined(separator: ","))] · CodeDirectory \(cds.count) 份 \(cds.joined(separator: " ")) · ident=\(ident)")
     }
 
     /// 安装预检（照 LC 的做法）：
