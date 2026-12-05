@@ -248,12 +248,21 @@ struct SignView: View {
                 Menu {
                     Button("查看信息") { infoApp = app }
                     Button("签名") { beginSign(app) }
+                    Button("直接安装（不重签）") { installAsIs(pending.url(for: app)) }
                     Button("删除", role: .destructive) { pending.remove(app) }
                 } label: {
                     Image(systemName: "ellipsis")
                         .foregroundColor(Brand.textMuted)
                         .frame(width: 26, height: 26)
                 }
+                Button { installAsIs(pending.url(for: app)) } label: {
+                    Text("直装")
+                        .font(.system(size: 12, weight: .semibold))
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(Capsule().stroke(Brand.green.opacity(0.85), lineWidth: 1))
+                        .foregroundColor(Brand.green)
+                }
+                .buttonStyle(.plain)
                 Button { beginSign(app) } label: {
                     Text("签名")
                         .font(.system(size: 12, weight: .semibold))
@@ -316,6 +325,7 @@ struct SignView: View {
             }
             Menu {
                 Button("查看信息") { signedInfo = item }
+                Button("直接安装（不重签）") { installAsIs(item.url) }
                 Button("分享 / 导出") { shareFile(item.url) }
                 Button("删除", role: .destructive) { pendingDelete = item.url }
             } label: {
@@ -334,6 +344,18 @@ struct SignView: View {
         }
         .swipeToDelete { deleteFile(item.url) }
         return card
+    }
+
+    /// 直接安装：原包一个字不动、不重签，直接递给系统。
+    /// 用来分离「签名输出的问题」和「安装链路 / 设备环境的问题」——
+    /// 别家工具签好能装的包，用这条路过一遍就知道锅在哪边。
+    private func installAsIs(_ url: URL) {
+        let info = LocalSigner.bundleInfo(url)
+        let bid = info.bundleId.isEmpty ? "com.yxqsign.signed" : info.bundleId
+        let title = info.name.isEmpty ? url.deletingPathExtension().lastPathComponent : info.name
+        InstallLog.shared.add("直接安装（不重签）：\(url.lastPathComponent) · 包 id=\(bid) · \(LocalSigner.isSigned(url) ? "包内已有签名" : "包内没有签名")")
+        state.showToast(.init(text: "正在直接安装原包，不重签…", isError: false))
+        installLocally(url, name: title, bundleId: bid, version: info.version)
     }
 
     private func installFile(_ url: URL, meta: (name: String, bundleId: String, version: String)) {
