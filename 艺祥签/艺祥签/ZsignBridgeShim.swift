@@ -206,6 +206,10 @@ private func yxq_unzip_impl(_ zipPath: String, _ destDir: String, scanOnly: Bool
 
             if name.hasSuffix("/") {
                 try? fm.createDirectory(at: dst, withIntermediateDirectories: true)
+                let dmode = (cd.u32(pos + 38) >> 16) & 0o777
+                if dmode != 0 {
+                    try? fm.setAttributes([.posixPermissions: NSNumber(value: dmode)], ofItemAtPath: dst.path)
+                }
             } else {
                 try? fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try fh.seek(toOffset: UInt64(dataOffset))
@@ -223,7 +227,24 @@ private func yxq_unzip_impl(_ zipPath: String, _ destDir: String, scanOnly: Bool
                     pos += 46 + nameLen + extraLen + commentLen
                     continue
                 }
-                try? out.write(to: dst, options: .atomic)
+                // 原包的 Unix 属性必须还原：符号链接要建成链接，可执行位要留住。
+                // 以前一律当普通文件 0644 写出，主程序和 Frameworks 里的可执行位全丢，
+                // 符号链接还被写成「内容是目标路径」的普通文件，装出来的包是坏的。
+                let ext = cd.u32(pos + 38)
+                let fmode = ext >> 16
+                if (fmode & 0o170000) == 0o120000 {
+                    let target = String(data: out, encoding: .utf8) ?? ""
+                    if !target.isEmpty {
+                        try? fm.removeItem(at: dst)
+                        try? fm.createSymbolicLink(atPath: dst.path, withDestinationPath: target)
+                    }
+                } else {
+                    try? out.write(to: dst, options: .atomic)
+                    let perm = fmode & 0o7777
+                    if perm != 0 {
+                        try? fm.setAttributes([.posixPermissions: NSNumber(value: perm)], ofItemAtPath: dst.path)
+                    }
+                }
             }
             pos += 46 + nameLen + extraLen + commentLen
         }
@@ -302,7 +323,23 @@ func yxq_zip_stream(_ baseDir: String, _ outIpa: String, _ level: Int32) -> Int3
         let flag: UInt16 = nameData.contains(where: { $0 >= 0x80 }) ? 0x0800 : 0
         let isLink = (try? item.url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink ?? false
         let attrs = try? fm.attributesOfItem(atPath: item.url.path)
-        let perms = (attrs?[.posixPermissions] as? NSNumber)?.uint32Value ?? (item.isDir ? 0o755 : 0o644)
+        var perms = (attrs?[.posixPermissions] as? NSNumber)?.uint32Value ?? (item.isDir ? 0o755 : 0o644)
+        // 可执行位兜底：主程序 / 动态库要是丢了 +x，系统装上去也起不来。
+        // 认 Mach-O 魔数（thin 32/64、大小端、fat），命中就补 0755。
+        if !isLink, !item.isDir, (perms & 0o111) == 0 {
+            if let h = try? FileHandle(forReadingFrom: item.url) {
+                let mg = [UInt8]((try? h.read(upToCount: 4)) ?? Data())
+                try? h.close()
+                if mg.count == 4 {
+                    let ml = UInt32(mg[0]) | (UInt32(mg[1]) << 8) | (UInt32(mg[2]) << 16) | (UInt32(mg[3]) << 24)
+                    let mb = (UInt32(mg[0]) << 24) | (UInt32(mg[1]) << 16) | (UInt32(mg[2]) << 8) | UInt32(mg[3])
+                    if ml == 0xFEED_FACE || ml == 0xFEED_FACF || ml == 0xCEFA_EDFE || ml == 0xCFFA_EDFE
+                        || mb == 0xCAFE_BABE || mb == 0xCAFE_BABF {
+                        perms |= 0o755
+                    }
+                }
+            }
+        }
         let mode: UInt32 = (isLink ? 0o120000 : (item.isDir ? 0o040000 : 0o100000)) | (perms & 0o777)
 
         var size: UInt64 = 0
