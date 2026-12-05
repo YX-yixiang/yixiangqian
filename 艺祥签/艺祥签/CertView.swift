@@ -96,18 +96,23 @@ struct CertView: View {
         Task {
             do {
                 let list = try await APIClient.shared.pullCerts()
+                InstallLog.shared.add("刷新拉取：服务端返回 \(list.count) 本")
                 var added = 0
                 var existed = 0
                 var failed = 0
                 for c in list {
                     let before = LocalCertStore.shared.items.count
+                    let appId = LocalCertStore.provisionAppId(base64: c.mobileprovision)
+                    InstallLog.shared.add("拉到：\(c.name) · 来源 \(c.source) · 到期 \(c.expireAt) · AppID=\(appId.isEmpty ? "未知" : appId)")
                     do {
                         _ = try LocalCertStore.shared.importPulled(c)
                         if LocalCertStore.shared.items.count > before { added += 1 } else { existed += 1 }
                     } catch {
                         failed += 1
+                        InstallLog.shared.add("入库失败：\(c.name) · \(error.localizedDescription)")
                     }
                 }
+                InstallLog.shared.add("刷新拉取结果：新增 \(added) · 已存在/合并 \(existed) · 失败 \(failed) · 本机共 \(LocalCertStore.shared.items.count) 本")
                 pulling = false
                 if added == 0 && existed == 0 {
                     state.showToast(.init(text: failed > 0 ? "拉取到的证书解析失败，检查密码是否正确" : "没有拉取到证书", isError: true))

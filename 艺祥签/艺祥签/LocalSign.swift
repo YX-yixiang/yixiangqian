@@ -161,23 +161,35 @@ final class LocalCertStore: ObservableObject {
         if changed || items.count != list.count { save() }
     }
 
-    /// 同一本证书可能被自动导入多次：按 team + bundleId + 到期时间 + 名称 去重，保留最早一条
+    /// 同一本证书可能被自动导入多次：只按 p12 文件内容去重，保留最早一条。
+    /// 以前按 team + bundleId + 到期时间 + 名称 去重，会把同团队同名的「另一本证书」当成重复，
+    /// 连 p12 文件一起从沙盒删掉 —— 一个 UDID 有 2 本证书却只剩 1 本，就是这里删的。
     private func dedupe(_ list: [LocalCert]) -> [LocalCert] {
-        var seen = Set<String>()
+        var indexByKey: [String: Int] = [:]
         var kept: [LocalCert] = []
         let fm = FileManager.default
         for cert in list {
-            let key = [cert.teamId, cert.bundleId, cert.expireAt, cert.name]
-                .joined(separator: "|").lowercased()
-            if seen.contains(key) {
-                // 清掉重复项自己的 p12 / mobileprovision，避免沙盒里越积越多
-                for p in [cert.p12Resolved, cert.provResolved] where !p.isEmpty {
-                    let used = kept.contains { $0.p12Resolved == p || $0.provResolved == p }
-                    if !used { try? fm.removeItem(atPath: p) }
+            let bytes = cert.p12Resolved.isEmpty ? Data() : ((try? Data(contentsOf: URL(fileURLWithPath: cert.p12Resolved))) ?? Data())
+            // 读不到 p12 的一律保留，绝不因为「看起来像重复」就删用户的证书
+            let key = bytes.isEmpty ? ("id:" + cert.id) : ("p12:" + String(bytes.hashValue))
+            if let idx = indexByKey[key] {
+                var main = kept[idx]
+                var extras = main.extraProvPaths ?? []
+                // 重复卡片名下的描述文件全部收进主卡片，一份都不丢
+                for rel in [cert.provPath] + (cert.extraProvPaths ?? []) where !rel.isEmpty {
+                    if rel == main.provPath || extras.contains(rel) { continue }
+                    if Self.resolve(rel).isEmpty { continue }
+                    extras.append(rel)
                 }
+                if main.provPath.isEmpty, !cert.provPath.isEmpty { main.provPath = cert.provPath }
+                main.extraProvPaths = extras.isEmpty ? nil : extras
+                kept[idx] = main
+                // 只删重复卡片自己的 p12；描述文件已被主卡片接管，不能删
+                let dup = cert.p12Resolved
+                if !dup.isEmpty, dup != main.p12Resolved { try? fm.removeItem(atPath: dup) }
                 continue
             }
-            seen.insert(key)
+            indexByKey[key] = kept.count
             kept.append(cert)
         }
         return kept
@@ -225,14 +237,35 @@ final class LocalCertStore: ObservableObject {
             if name.isEmpty { name = meta.name }
         }
 
-        if let existing = items.first(where: {
-            $0.teamId == team && $0.bundleId == bundleId &&
-            $0.expireAt == expire && $0.name == name
-        }), existing.hasP12 {
-            // 这次解析出来的是同一本证书，直接复用，不再新增第二张卡片
+        // 判重只认 p12 内容：
+        // 以前按 team+bundleId+expireAt+name 判重，同一本证书的第二份描述文件、
+        // 或者同名同团队同到期的另一本证书，都会被当成「已存在」直接丢掉 —— 这就是 UDID 明明有 2 本却只拉到 1 本的原因。
+        let newP12Data = (try? Data(contentsOf: dstP12)) ?? Data()
+        var sameP12: LocalCert?
+        if !newP12Data.isEmpty {
+            for it in items where it.hasP12 {
+                let old = (try? Data(contentsOf: URL(fileURLWithPath: it.p12Resolved))) ?? Data()
+                if !old.isEmpty && old == newP12Data { sameP12 = it; break }
+            }
+        }
+        if let existing = sameP12 {
             try? FileManager.default.removeItem(at: dstP12)
-            try? FileManager.default.removeItem(at: dir.appendingPathComponent("\(uid).mobileprovision"))
-            return existing
+            let moved = dir.appendingPathComponent("\(uid).mobileprovision")
+            var knownUuids: [String] = []
+            for p in profileCandidates(existing) {
+                if let m = try? Self.parseProvision(URL(fileURLWithPath: p)), !m.uuid.isEmpty {
+                    knownUuids.append(m.uuid)
+                }
+            }
+            if !prof.uuid.isEmpty, !knownUuids.contains(prof.uuid), FileManager.default.fileExists(atPath: moved.path) {
+                // 同一本证书的另一份描述文件：挂到同一张卡片下，签名时按包 id 挑
+                _ = try? attachProfile(moved, to: existing)
+                InstallLog.shared.add("证书 \(existing.name)：同一本证书，新增一份描述文件 AppID=\(prof.appId)")
+            } else {
+                InstallLog.shared.add("证书 \(existing.name)：同一本证书同一份描述文件，已存在")
+            }
+            try? FileManager.default.removeItem(at: moved)
+            return items.first(where: { $0.id == existing.id }) ?? existing
         }
 
         let cert = LocalCert(id: uid, name: name.isEmpty ? "本地证书" : name,
@@ -271,6 +304,15 @@ final class LocalCertStore: ObservableObject {
             try? FileManager.default.removeItem(at: tmpMp)
         }
         return try importCert(p12: tmpP12, prov: tmpMp, password: c.password.isEmpty ? "1" : c.password)
+    }
+
+    /// 从 base64 描述文件里读出 AppID（只用于日志诊断）
+    static func provisionAppId(base64: String) -> String {
+        guard let d = Data(base64Encoded: base64, options: .ignoreUnknownCharacters), !d.isEmpty else { return "" }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("peek-\(UUID().uuidString).mobileprovision")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        do { try d.write(to: tmp) } catch { return "" }
+        return (try? parseProvision(tmp))?.appId ?? ""
     }
 
     /// 证书类型：企业 / 开发 / 设备授权 / 发布
