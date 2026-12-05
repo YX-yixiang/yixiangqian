@@ -1070,9 +1070,17 @@ final class LocalSigner {
                                options.removeUISupported ? 1 : 0,
                                options.enableDocs ? 1 : 0,
                                options.removeProvision ? 1 : 0)
+            // 签名引擎自己的输出以前只在失败时才看，成功时全丢了。
+            // 现在无论成败都把末尾若干行记进运行日志，便于核对它到底签了哪些东西。
+            let ztxt = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+            if !ztxt.isEmpty {
+                let zl = ztxt.split(separator: "\n").map { String($0) }.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                for line in zl.suffix(30) {
+                    InstallLog.shared.add("zsign: " + String(line.prefix(220)))
+                }
+            }
             guard code == 0 else {
-                let txt = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
-                throw LocalSignError.signFailed(Self.tail(txt))
+                throw LocalSignError.signFailed(Self.tail(ztxt))
             }
 
             // 签名自检：证书和描述文件到底有没有真的写进包里
@@ -1082,6 +1090,31 @@ final class LocalSigner {
             let team = cert?.teamId ?? ""
             let teamOK = !team.isEmpty && provData.range(of: Data(team.utf8)) != nil
             InstallLog.shared.add("签名自检：描述文件 \(provData.isEmpty ? "缺失" : "已写入 \(provData.count) 字节") · team \(team.isEmpty ? "无" : team)\(teamOK ? " 匹配" : " 不匹配") · CodeResources \(FileManager.default.fileExists(atPath: csFile.path) ? "已生成" : "缺失")")
+
+            // 描述文件里到底有没有这台机器：不在名单内，系统一定拒装
+            if let pm = try? await LocalCertStore.parseProvision(provFile) {
+                let mine = (UserDefaults.standard.string(forKey: "yxq.udid") ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                let list = pm.deviceList.map { $0.uppercased() }
+                let inList = pm.allDevices || (!mine.isEmpty && list.contains(mine))
+                InstallLog.shared.add("设备授权：描述文件 \(pm.allDevices ? "不限设备" : "\(list.count) 台") · 本机 \(mine.isEmpty ? "未取到 UDID" : mine) \(inList ? "在名单内" : "不在名单内")")
+            }
+
+            // 主程序代码签名里真正写进去的权限，系统校验的是这一份
+            var exeName2 = app.lastPathComponent.replacingOccurrences(of: ".app", with: "")
+            if let d = try? Data(contentsOf: app.appendingPathComponent("Info.plist")),
+               let any = try? PropertyListSerialization.propertyList(from: d, options: [], format: nil),
+               let pl = any as? [String: Any],
+               let e = pl["CFBundleExecutable"] as? String, !e.isEmpty {
+                exeName2 = e
+            }
+            if let ent = Self.signedEntitlements(app.appendingPathComponent(exeName2)) {
+                let aid = ent["application-identifier"] as? String ?? "无"
+                let gta = (ent["get-task-allow"] as? Bool).map { $0 ? "true" : "false" } ?? "无"
+                let tid = ent["com.apple.developer.team-identifier"] as? String ?? "无"
+                InstallLog.shared.add("签名权限：application-identifier=\(aid) · team=\(tid) · get-task-allow=\(gta) · 共 \(ent.count) 项")
+            } else {
+                InstallLog.shared.add("签名权限：主程序里读不到代码签名 entitlements（异常）")
+            }
 
             guard Self.pack(unpack, out, level: Int32(options.zipLevel)) else { throw LocalSignError.zip }
 
@@ -1808,6 +1841,88 @@ final class LocalSigner {
             p += sz
         }
         return 0
+    }
+
+    /// 读主程序代码签名里「真正写进去」的 entitlements。
+    /// SuperBlob(0xfade0cc0) → CSSLOT_ENTITLEMENTS(5) → Blob(0xfade7171) → XML plist。
+    /// 系统安装时校验的就是这份，不是描述文件里那份，所以必须单独核对。
+    static func signedEntitlements(_ url: URL) -> [String: Any]? {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? fh.close() }
+        func bytes(_ off: UInt64, _ n: Int) -> [UInt8] {
+            try? fh.seek(toOffset: off)
+            return [UInt8]((try? fh.read(upToCount: n)) ?? Data())
+        }
+        func le32(_ b: [UInt8], _ i: Int) -> UInt32 {
+            guard i >= 0, i + 4 <= b.count else { return 0 }
+            return UInt32(b[i]) | (UInt32(b[i+1]) << 8) | (UInt32(b[i+2]) << 16) | (UInt32(b[i+3]) << 24)
+        }
+        func be32(_ b: [UInt8], _ i: Int) -> UInt32 {
+            guard i >= 0, i + 4 <= b.count else { return 0 }
+            return (UInt32(b[i]) << 24) | (UInt32(b[i+1]) << 16) | (UInt32(b[i+2]) << 8) | UInt32(b[i+3])
+        }
+        let head = bytes(0, 4096)
+        guard head.count >= 32 else { return nil }
+        var sliceOff: UInt64 = 0
+        let magicBE = be32(head, 0)
+        if magicBE == 0xCAFE_BABE || magicBE == 0xCAFE_BABF {
+            let n = Int(be32(head, 4))
+            let is64 = magicBE == 0xCAFE_BABF
+            let stride = is64 ? 32 : 20
+            var best: UInt64 = 0
+            for i in 0..<max(0, min(n, 32)) {
+                let p = 8 + i * stride
+                guard p + stride <= head.count else { break }
+                let cpu = be32(head, p)
+                let off = is64
+                    ? (UInt64(be32(head, p + 8)) << 32) | UInt64(be32(head, p + 12))
+                    : UInt64(be32(head, p + 8))
+                if best == 0 { best = off }
+                if cpu == 0x0100_000C { best = off; break }
+            }
+            guard best > 0 else { return nil }
+            sliceOff = best
+        }
+        let mh = bytes(sliceOff, 1 << 20)
+        guard mh.count >= 32 else { return nil }
+        let m = le32(mh, 0)
+        var headerSize = 0
+        if m == 0xFEED_FACF { headerSize = 32 }
+        else if m == 0xFEED_FACE { headerSize = 28 }
+        else { return nil }
+        let ncmds = Int(le32(mh, 16))
+        var p = headerSize
+        var sigOff: UInt64 = 0
+        var sigLen: Int = 0
+        for _ in 0..<max(0, min(ncmds, 4096)) {
+            guard p + 8 <= mh.count else { break }
+            let cmd = le32(mh, p)
+            let sz = Int(le32(mh, p + 4))
+            if sz <= 0 { break }
+            if cmd == 0x1D { // LC_CODE_SIGNATURE
+                guard p + 16 <= mh.count else { return nil }
+                sigOff = sliceOff + UInt64(le32(mh, p + 8))
+                sigLen = Int(le32(mh, p + 12))
+                break
+            }
+            p += sz
+        }
+        guard sigOff > 0, sigLen > 12 else { return nil }
+        let sb = bytes(sigOff, min(sigLen, 4 << 20))
+        guard sb.count >= 12, be32(sb, 0) == 0xFADE_0CC0 else { return nil }
+        let nBlob = Int(be32(sb, 8))
+        for i in 0..<max(0, min(nBlob, 64)) {
+            let q = 12 + i * 8
+            guard q + 8 <= sb.count else { break }
+            if be32(sb, q) != 5 { continue }
+            let off = Int(be32(sb, q + 4))
+            guard off + 8 <= sb.count, be32(sb, off) == 0xFADE_7171 else { return nil }
+            let len = Int(be32(sb, off + 4))
+            guard len > 8, off + len <= sb.count else { return nil }
+            let xml = Data(sb[(off + 8)..<(off + len)])
+            return (try? PropertyListSerialization.propertyList(from: xml, options: [], format: nil)) as? [String: Any]
+        }
+        return nil
     }
 
     /// 安装预检（照 LC 的做法）：
