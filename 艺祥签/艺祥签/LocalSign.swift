@@ -2187,7 +2187,7 @@ final class LocalSigner {
 
     /// 安装预检（照 LC 的做法）：
     /// 1. 主程序仍是 App Store FairPlay 加密 → 直接拦下。重签后 installd 走 sinf 校验必失败（错误码 61），换证书也没用。
-    /// 2. 删掉 SC_Info（App Store 的 DRM 目录）和 META-INF（App Store 打包元数据），留着同样触发 sinf 校验失败。
+    /// 2. 删掉 SC_Info 里的 .sinf（FairPlay 签名信息），目录和 supf/supp/supx 保留 —— 与 LC 实测能装的包完全一致。
     static func preflight(_ app: URL) throws {
         let fm = FileManager.default
         var exeName = app.lastPathComponent
@@ -2228,14 +2228,31 @@ final class LocalSigner {
             }
         }
         var done: [String] = []
-        // 实测对照：LC 用同一本证书签出来的小红书，包里 SC_Info / META-INF 一共 87 条全都保留着，照样能装。
-        // 之前一律删掉是我们自己的猜测，反而让包结构和 LC 不一致。这里改成只统计不删。
+        // 实测对照（逐条查过 LC 那个能装的小红书包）：SC_Info 目录和 .supf/.supp/.supx 全保留，
+        // 但 .sinf 一个不剩 —— 84 条 SC_Info 里 70 个文件全是 supf/supp/supx，sinf 总数 0。
+        // .sinf 是 FairPlay 的签名信息，installd 见到它就走 DRM 校验；包已砸壳、sinf 却是原包的，
+        // 校验必失败，表现就是 IPA 整个下完却装不上。所以只删 .sinf，其余原样保留。
+        var sinf: [URL] = []
+        var keep = 0
+        if let en2 = fm.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey]) {
+            while let u = en2.nextObject() as? URL {
+                if u.pathExtension.lowercased() == "sinf" { sinf.append(u) }
+                else if u.path.contains("/SC_Info/") { keep += 1 }
+            }
+        }
+        for u in sinf {
+            if (try? fm.removeItem(at: u)) != nil { done.append(u.lastPathComponent) }
+        }
         if hits.isEmpty {
             InstallLog.shared.add("预检：包内没有 SC_Info / META-INF")
         } else {
-            InstallLog.shared.add("预检：保留 SC_Info / META-INF 共 \(hits.count) 项（与 LC 实测能装的包一致，不再删除）")
+            InstallLog.shared.add("预检：保留 SC_Info / META-INF 共 \(hits.count) 项")
         }
-        _ = done
+        if sinf.isEmpty {
+            InstallLog.shared.add("预检：包内没有 .sinf（与 LC 能装的包一致）")
+        } else {
+            InstallLog.shared.add("预检：删除 FairPlay .sinf \(done.count)/\(sinf.count) 个 → \(done.prefix(6).joined(separator: "、"))\(done.count > 6 ? " …" : "")；SC_Info 其余 \(keep) 项保留")
+        }
     }
 
     /// 打包成 IPA（流式 stored，几百 MB 不吃内存）。
