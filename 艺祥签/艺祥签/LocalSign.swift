@@ -1661,6 +1661,7 @@ final class LocalSigner {
         }
 
         let name = options.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawMainId = (pl["CFBundleIdentifier"] as? String) ?? ""
         if !name.isEmpty {
             pl["CFBundleDisplayName"] = name
             pl["CFBundleName"] = name
@@ -1729,6 +1730,71 @@ final class LocalSigner {
             guard !safe.isEmpty else { continue }
             try? fm.removeItem(at: app.appendingPathComponent(safe))
         }
+        // 扩展包名必须挂在主包名下面，否则系统下载完 IPA 也会拒装
+        Self.alignExtensionIds(app, origMainId: rawMainId)
+    }
+
+    /// iOS 硬规则：每个 .appex / 内嵌 .app 的 CFBundleIdentifier 必须以「主包 CFBundleIdentifier + .」开头。
+    /// 抖音这类改版包主包名被加了后缀（com.ss.iphone.ugc.Aweme → …Aweme.1），
+    /// 但 PlugIns 里的扩展还是老前缀，系统校验宿主关系不通过，表现就是 IPA 下完却装不上。
+    /// 这里先把每个扩展的原 id 打进日志，再按主包名对齐。
+    static func alignExtensionIds(_ app: URL, origMainId: String) {
+        let fm = FileManager.default
+        guard let md = try? Data(contentsOf: app.appendingPathComponent("Info.plist")),
+              let mp = try? PropertyListSerialization.propertyList(from: md, options: [], format: nil) as? [String: Any],
+              let mainId = mp["CFBundleIdentifier"] as? String, !mainId.isEmpty else { return }
+        var subs: [URL] = []
+        if let en = fm.enumerator(at: app, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
+            for case let u as URL in en {
+                let ext = u.pathExtension.lowercased()
+                guard ext == "appex" || (ext == "app" && u.path != app.path) else { continue }
+                subs.append(u)
+            }
+        }
+        guard !subs.isEmpty else {
+            InstallLog.shared.add("扩展检查：包内没有扩展，主包 id=\(mainId)")
+            return
+        }
+        var fixed = 0
+        for u in subs.sorted(by: { $0.path < $1.path }) {
+            let pu = u.appendingPathComponent("Info.plist")
+            guard let d = try? Data(contentsOf: pu),
+                  var pl = try? PropertyListSerialization.propertyList(from: d, options: [], format: nil) as? [String: Any],
+                  let old = pl["CFBundleIdentifier"] as? String, !old.isEmpty else {
+                InstallLog.shared.add("扩展检查：\(u.lastPathComponent) 读不到包 id")
+                continue
+            }
+            if old == mainId || old.hasPrefix(mainId + ".") {
+                InstallLog.shared.add("扩展检查：\(u.lastPathComponent) id=\(old) 已挂在主包下")
+                continue
+            }
+            var newId: String
+            if !origMainId.isEmpty, old.hasPrefix(origMainId + ".") {
+                newId = mainId + old.dropFirst(origMainId.count)
+            } else {
+                // 前缀完全对不上（原包就已被改过名），拿扩展自己最后一段挂到主包名下
+                let tail = old.split(separator: ".").last.map(String.init) ?? u.deletingPathExtension().lastPathComponent
+                newId = mainId + "." + tail
+            }
+            newId = Self.sanitizeBundleId(newId)
+            InstallLog.shared.add("扩展检查：\(u.lastPathComponent) id=\(old) 不在主包 \(mainId) 下 → 改为 \(newId)")
+            pl["CFBundleIdentifier"] = newId
+            // Watch  companion 指回宿主，一并对齐
+            if let wk = pl["WKCompanionAppBundleIdentifier"] as? String, !wk.isEmpty, wk != mainId {
+                pl["WKCompanionAppBundleIdentifier"] = mainId
+            }
+            if var ns = pl["NSExtension"] as? [String: Any],
+               let attrs = ns["NSExtensionAttributes"] as? [String: Any],
+               let wkApp = attrs["WKAppBundleIdentifier"] as? String, wkApp != mainId {
+                var a = attrs; a["WKAppBundleIdentifier"] = mainId
+                ns["NSExtensionAttributes"] = a
+                pl["NSExtension"] = ns
+            }
+            if let out = try? PropertyListSerialization.data(fromPropertyList: pl, format: .xml, options: 0) {
+                if (try? out.write(to: pu)) != nil { fixed += 1 }
+            }
+        }
+        InstallLog.shared.add("扩展检查：共 \(subs.count) 个扩展，主包 id=\(mainId)，已对齐 \(fixed) 个")
     }
 
     /// 白图标修复：用包里最大的 png 补齐 AppIcon 的标准文件名，并修正 Info.plist 声明
