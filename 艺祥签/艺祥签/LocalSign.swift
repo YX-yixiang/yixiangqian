@@ -975,7 +975,15 @@ final class LocalSigner {
         // 这是 iOS 的硬规则，不是选项。默认关闭，不打开就完全保留原包 id。
         // 开关存在 UserDefaults，一键安装和签名面板两条路都认，避免面板设置传不到快捷安装。
         let origBid = options.bundleId
-        let adaptOn = options.adaptToProfile || UserDefaults.standard.bool(forKey: "yxq.adaptToProfile")
+        // 1.8.9：这四个开关已从签名面板移除，行为固定在已实测通过的形态——
+        // 不按证书适配、保留原包名、不删扩展、不删 Watch。这里同时清掉历史遗留的
+        // UserDefaults 值，避免旧版本手动打开过的开关在新版本里悄悄生效、改变签名结果。
+        UserDefaults.standard.removeObject(forKey: "yxq.adaptToProfile")
+        UserDefaults.standard.removeObject(forKey: "yxq.forceKeepOriginalId")
+        options.adaptToProfile = false
+        options.removePlugins = false
+        options.removeWatch = false
+        let adaptOn = false
         // 「保留原包名」默认开。实测证据：LC 用同一本证书签出来的小红书，包名 com.xingin.discover 一个字没改，
         // 签名里的 application-identifier 仍是 5D8JLV25B6.app.parsnip6330.badger9708，两者不一致照样能装。
         // 所以默认不改包名（多个 App 各自包名不变、不互相覆盖）；只有显式打开「按证书适配」才把包名改成描述文件的 AppID。
@@ -1398,21 +1406,36 @@ final class LocalSigner {
             }
         }
 
-        // Info.plist 里没写图标名（或图标名对不上文件）时，直接在包里挑一张最大的方图当图标，
-        // 轻松签也是这么兜底的：绝不因为一张图标把整个列表留白
+        // Info.plist 里没写图标名（或图标名对不上文件）时的兜底：
+        // 先认名字（AppIcon* / Icon*），再挑最大方图。直接挑最大方图会挑到微信表情包这类无关大图。
         if iconPath == nil {
             let contents = (try? fm.contentsOfDirectory(at: app, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles])) ?? []
             let pngs = contents.filter {
-                $0.pathExtension.lowercased() == "png"
-                    && !$0.lastPathComponent.lowercased().contains("launch")
+                let low = $0.lastPathComponent.lowercased()
+                return ($0.pathExtension.lowercased() == "png" || low.hasPrefix("itunesartwork"))
+                    && !low.contains("launch")
+            }
+            func squarePx(_ u: URL) -> Int? {
+                guard let img = UIImage(contentsOfFile: u.path) else { return nil }
+                let w = Int(img.size.width), h = Int(img.size.height)
+                guard w >= 60, h >= 60, abs(w - h) <= max(4, min(w, h) / 5) else { return nil }
+                return w * h
+            }
+            let named = pngs.filter {
+                let b = $0.deletingPathExtension().lastPathComponent.lowercased()
+                return b.hasPrefix("appicon") || b == "icon" || b.hasPrefix("itunesartwork")
             }
             var best: (URL, Int)?
-            for p in pngs {
-                guard let img = UIImage(contentsOfFile: p.path) else { continue }
-                let w = Int(img.size.width), h = Int(img.size.height)
-                guard w >= 60, h >= 60, abs(w - h) <= max(4, min(w, h) / 5) else { continue }
-                let px = w * h
+            for p in (named.isEmpty ? pngs : named) {
+                guard let px = squarePx(p) else { continue }
                 if best == nil || px > best!.1 { best = (p, px) }
+            }
+            // 名字优先那批都不合格时，再退回全部 png
+            if best == nil, !named.isEmpty {
+                for p in pngs {
+                    guard let px = squarePx(p) else { continue }
+                    if best == nil || px > best!.1 { best = (p, px) }
+                }
             }
             if let best {
                 let dir = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -1421,6 +1444,26 @@ final class LocalSigner {
                 let dst = dir.appendingPathComponent("\(UUID().uuidString).png")
                 if (try? fm.copyItem(at: best.0, to: dst)) != nil {
                     iconPath = dst.path
+                }
+            }
+        }
+
+        // 最后一层：IPA 顶层的 icon.png / iTunesArtwork（别人签好的包常见）
+        if iconPath == nil {
+            let tops = (try? fm.contentsOfDirectory(at: work, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+            let cand = tops.filter {
+                let low = $0.lastPathComponent.lowercased()
+                return low == "icon.png" || low.hasPrefix("itunesartwork")
+            }.sorted { $0.lastPathComponent.lowercased() < $1.lastPathComponent.lowercased() }
+            for c in cand {
+                guard UIImage(contentsOfFile: c.path) != nil else { continue }
+                let dir = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                    .appendingPathComponent("Pending/icons", isDirectory: true)
+                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                let dst = dir.appendingPathComponent("\(UUID().uuidString).png")
+                if (try? fm.copyItem(at: c, to: dst)) != nil {
+                    iconPath = dst.path
+                    break
                 }
             }
         }
@@ -3800,6 +3843,9 @@ struct ImportCertSheet: View {
     @State private var provLabel = "未选择"
     @State private var password = ""
     @State private var busy = false
+    @State private var scanning = false
+    @State private var pairNote = ""
+    @State private var askPassword = false
 
     var body: some View {
         AppNavigation {
@@ -3809,6 +3855,28 @@ struct ImportCertSheet: View {
                         .font(.system(size: 12))
                         .foregroundColor(Brand.textMuted)
                         .lineSpacing(3)
+
+                    SectionCard(title: "一键导入") {
+                        VStack(spacing: 12) {
+                            Button { pickAny() } label: {
+                                fileRow(title: scanning ? "正在识别…" : "选择文件（可多选 / ZIP / 文件夹）",
+                                        value: scanning ? "" : "自动配对",
+                                        icon: "shippingbox.fill")
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(scanning)
+                            if !pairNote.isEmpty {
+                                Text(pairNote)
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(Brand.textMuted)
+                                    .lineSpacing(3)
+                            }
+                            Text("选一个装着 p12 和描述文件的 ZIP 或文件夹，或者直接把两个文件一起选中，App 自己找出来配好；配好之后再单独输证书密码。")
+                                .font(.system(size: 11))
+                                .foregroundColor(Brand.textMuted)
+                                .lineSpacing(3)
+                        }
+                    }
 
                     SectionCard(title: "证书文件") {
                         VStack(spacing: 12) {
@@ -3860,6 +3928,123 @@ struct ImportCertSheet: View {
 
         }
         .yxqDetents(medium: true, large: true)
+        .sheet(isPresented: $askPassword) { passwordStep }
+    }
+
+    /// 第二步：文件配好之后才问密码（芒果签就是这个顺序）
+    private var passwordStep: some View {
+        AppNavigation {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("已识别到证书：\(p12Label)")
+                    .font(.system(size: 13))
+                    .foregroundColor(Brand.textPrimary)
+                if !provLabel.isEmpty && provLabel != "未选择" {
+                    Text("描述文件：\(provLabel)")
+                        .font(.system(size: 12))
+                        .foregroundColor(Brand.textMuted)
+                }
+                SectionCard(title: "证书密码") {
+                    SecureField("导出 p12 时设置的密码", text: $password)
+                        .font(.system(size: 14, design: .monospaced))
+                        .foregroundColor(Brand.textPrimary)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+                PrimaryButton(title: busy ? "导入中…" : "确认导入",
+                              systemImage: "checkmark.seal.fill",
+                              enabled: !password.isEmpty && !busy,
+                              loading: busy) {
+                    doImport()
+                }
+                Text("密码只在本机用来解开 p12，不会上传。")
+                    .font(.system(size: 11))
+                    .foregroundColor(Brand.textMuted)
+                Spacer()
+            }
+            .padding(18)
+            .background(Brand.bgGradient.ignoresSafeArea())
+            .navigationTitle("输入证书密码")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("取消") { askPassword = false }.foregroundColor(Brand.cyan)
+                }
+            }
+        }
+        .yxqDetents(medium: true, large: true)
+    }
+
+    /// 一次选多个文件 / 一个 ZIP / 一个文件夹，自动找出 p12 与描述文件
+    private func pickAny() {
+        FilePickerCoordinator.presentMultiple([.item]) { urls in
+            guard !urls.isEmpty else { return }
+            scanning = true
+            pairNote = ""
+            Task {
+                let result = Self.collectCertFiles(urls)
+                scanning = false
+                if let p = result.0 { p12 = p; p12Label = result.2 }
+                if let v = result.1 { prov = v; provLabel = result.3 }
+                if result.0 == nil {
+                    pairNote = "没找到 .p12 证书文件。ZIP 里请确认包含 p12（也可能是 .pfx）。"
+                    state.showToast(.init(text: "没找到 p12 证书文件", isError: true))
+                    return
+                }
+                pairNote = result.1 == nil
+                    ? "已找到证书，但没找到描述文件（.mobileprovision）。企业证书可以先只导入证书。"
+                    : "已自动配好证书和描述文件，下一步输入密码。"
+                password = ""
+                askPassword = true
+            }
+        }
+    }
+
+    /// 在选中的文件 / 文件夹 / ZIP 里递归找 p12 与 mobileprovision，返回落到沙盒的路径
+    private static func collectCertFiles(_ urls: [URL]) -> (URL?, URL?, String, String) {
+        let fm = FileManager.default
+        var foundP12: URL?
+        var foundProv: URL?
+        var p12Name = ""
+        var provName = ""
+
+        func consider(_ u: URL) {
+            let ext = u.pathExtension.lowercased()
+            if ext == "p12" || ext == "pfx" {
+                if foundP12 == nil, let s = try? FileInbox.stage(u) {
+                    foundP12 = s; p12Name = u.lastPathComponent
+                }
+            } else if ext == "mobileprovision" || ext == "provisionprofile" {
+                if foundProv == nil, let s = try? FileInbox.stage(u) {
+                    foundProv = s; provName = u.lastPathComponent
+                }
+            }
+        }
+
+        func walk(_ dir: URL, depth: Int) {
+            guard depth < 6 else { return }
+            let all = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
+            for u in all {
+                let isDir = (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                if isDir { walk(u, depth: depth + 1) } else { consider(u) }
+            }
+        }
+
+        for raw in urls {
+            let scoped = raw.startAccessingSecurityScopedResource()
+            defer { if scoped { raw.stopAccessingSecurityScopedResource() } }
+            let isDir = (try? raw.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if isDir {
+                walk(raw, depth: 0)
+            } else if raw.pathExtension.lowercased() == "zip" {
+                let out = fm.temporaryDirectory.appendingPathComponent("yxq-certzip-\(UUID().uuidString)", isDirectory: true)
+                try? fm.createDirectory(at: out, withIntermediateDirectories: true)
+                if yxq_unzip(raw.path, out.path) == 0 { walk(out, depth: 0) }
+                try? fm.removeItem(at: out)
+            } else {
+                consider(raw)
+            }
+        }
+        return (foundP12, foundProv, p12Name, provName)
     }
 
     private func fileRow(title: String, value: String, icon: String) -> some View {
@@ -3894,12 +4079,14 @@ struct ImportCertSheet: View {
 
     private func doImport() {
         guard let p12 else { return }
-        guard p12.pathExtension.lowercased() == "p12" else {
+        let p12Ext = p12.pathExtension.lowercased()
+        guard p12Ext == "p12" || p12Ext == "pfx" else {
             state.showToast(.init(text: "证书请选择 .p12 文件", isError: true))
             return
         }
         if password.isEmpty {
-            state.showToast(.init(text: "请填写 p12 密码（导出时设置的那个）", isError: true))
+            // 文件先选好，密码单独一步问，不再一上来就拦着要密码
+            askPassword = true
             return
         }
         busy = true
@@ -3907,6 +4094,7 @@ struct ImportCertSheet: View {
             do {
                 let cert = try LocalCertStore.shared.importCert(p12: p12, prov: prov, password: password)
                 state.showToast(.init(text: "已导入：\(cert.name)", isError: false))
+                askPassword = false
                 dismiss()
             } catch {
                 state.showToast(.init(text: error.localizedDescription, isError: true))

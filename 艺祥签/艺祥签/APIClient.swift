@@ -216,7 +216,12 @@ final class APIClient {
             InstallLog.shared.add("拉取证书被拒：HTTP \(http) · code \(env.code) · \(m)")
             throw APIError.server("\(m)（HTTP \(http)·code \(env.code)）")
         }
-        return env.data?.list ?? []
+        let list = env.data?.list ?? []
+        InstallLog.shared.add("拉取证书成功：共 \(list.count) 本（服务端 total=\(env.data?.total ?? 0)）")
+        if let t = env.data?.total, t > list.count {
+            InstallLog.shared.add("注意：有 \(t - list.count) 本证书数据不完整已跳过")
+        }
+        return list
     }
 
     func get<T: Decodable>(_ path: String, query: [String: String]? = nil) async throws -> T {

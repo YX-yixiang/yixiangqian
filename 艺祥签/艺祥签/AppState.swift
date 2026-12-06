@@ -1513,7 +1513,8 @@ final class PluginStore: ObservableObject {
         return d
     }
 
-    func add(fileURL: URL) throws {
+    @discardableResult
+    func add(fileURL: URL) throws -> PluginFile {
         // 从系统文件选择器拿到的 URL 需要先申请安全作用域
         let scoped = fileURL.startAccessingSecurityScopedResource()
         defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
@@ -1532,10 +1533,13 @@ final class PluginStore: ObservableObject {
         }
         let dest = dir.appendingPathComponent(fileName)
         try FileManager.default.copyItem(at: fileURL, to: dest)
-        let size = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int) ?? 0
-        items.insert(PluginFile(id: UUID().uuidString, name: fileURL.lastPathComponent,
-                                fileName: fileName, size: size, addedAt: nowText()), at: 0)
+        // size 属性是 NSNumber，直接 as? Int 在部分系统上桥接不到，会记成 0
+        let size = ((try? FileManager.default.attributesOfItem(atPath: dest.path))?[.size] as? NSNumber)?.intValue ?? 0
+        let item = PluginFile(id: UUID().uuidString, name: fileName,
+                              fileName: fileName, size: size, addedAt: nowText())
+        items.insert(item, at: 0)
         persist()
+        return item
     }
 
     func remove(_ p: PluginFile) {

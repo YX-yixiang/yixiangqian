@@ -80,6 +80,25 @@ struct PulledCertList: Decodable {
     let total: Int
     let udid: String?
     let list: [PulledCert]
+
+    enum CodingKeys: String, CodingKey { case total, udid, list }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        total = (try? c.decodeIfPresent(Int.self, forKey: .total)) ?? 0
+        udid = try? c.decodeIfPresent(String.self, forKey: .udid)
+        // 逐本解：某一本字段缺失/类型不对，只丢那一本，不再整批解不开
+        let wrapped = (try? c.decodeIfPresent([YXQFailable<PulledCert>].self, forKey: .list)) ?? []
+        list = wrapped.compactMap { $0.value }
+    }
+}
+
+/// 包一层「解不开就当 nil」，避免一条坏数据把整个数组连带整批证书拖垮
+struct YXQFailable<Base: Decodable>: Decodable {
+    let value: Base?
+    init(from decoder: Decoder) throws {
+        value = try? Base(from: decoder)
+    }
 }
 
 struct PulledCert: Decodable, Identifiable {
@@ -99,6 +118,26 @@ struct PulledCert: Decodable, Identifiable {
         case stateLabel = "state_label"
         case expireAt = "expire_at"
         case daysLeft = "days_left"
+    }
+
+    // 服务端多本证书里只要有一本的 expire_at 是 null、id 是数字，整批就解不开，
+    // 表现为「服务端返回无法解析」。这里全部按可缺省处理，缺什么补什么。
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        var rawId = ""
+        if let s = try? c.decodeIfPresent(String.self, forKey: .id) { rawId = s }
+        else if let n = try? c.decodeIfPresent(Int.self, forKey: .id) { rawId = String(n) }
+        source = (try? c.decodeIfPresent(String.self, forKey: .source)) ?? ""
+        name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? ""
+        p12 = (try? c.decodeIfPresent(String.self, forKey: .p12)) ?? ""
+        mobileprovision = (try? c.decodeIfPresent(String.self, forKey: .mobileprovision)) ?? ""
+        // 服务端 id 可能是空串，多本同为空会让 SwiftUI 列表认成同一条；用描述文件内容兜一个唯一 id
+        id = rawId.isEmpty ? String(mobileprovision.prefix(48)) : rawId
+        password = (try? c.decodeIfPresent(String.self, forKey: .password)) ?? ""
+        state = (try? c.decodeIfPresent(String.self, forKey: .state)) ?? ""
+        stateLabel = (try? c.decodeIfPresent(String.self, forKey: .stateLabel)) ?? ""
+        expireAt = (try? c.decodeIfPresent(String.self, forKey: .expireAt)) ?? ""
+        daysLeft = try? c.decodeIfPresent(Int.self, forKey: .daysLeft)
     }
 }
 

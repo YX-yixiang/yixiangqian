@@ -15,6 +15,28 @@ final class FilePickerCoordinator: NSObject, UIDocumentPickerDelegate {
     private static var alive: FilePickerCoordinator?
 
     private var completion: ((URL?) -> Void)?
+    private var multiCompletion: (([URL]) -> Void)?
+
+    /// 一次选多个文件（证书导入用：p12 和描述文件一起选，或整包一起选）
+    static func presentMultiple(_ types: [UTType] = [.item], onPick: @escaping ([URL]) -> Void) {
+        let coordinator = FilePickerCoordinator()
+        coordinator.multiCompletion = onPick
+        alive = coordinator
+
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+        picker.delegate = coordinator
+        picker.allowsMultipleSelection = true
+        picker.modalPresentationStyle = .formSheet
+
+        DispatchQueue.main.async {
+            guard let top = coordinator.topViewController() else {
+                onPick([])
+                alive = nil
+                return
+            }
+            top.present(picker, animated: true)
+        }
+    }
 
     static func present(_ types: [UTType] = [.item], onPick: @escaping (URL?) -> Void) {
         let coordinator = FilePickerCoordinator()
@@ -51,17 +73,18 @@ final class FilePickerCoordinator: NSObject, UIDocumentPickerDelegate {
     }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-        completion?(urls.first)
+        if let m = multiCompletion { m(urls) } else { completion?(urls.first) }
         finish()
     }
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-        completion?(nil)
+        if let m = multiCompletion { m([]) } else { completion?(nil) }
         finish()
     }
 
     private func finish() {
         completion = nil
+        multiCompletion = nil
         FilePickerCoordinator.alive = nil
     }
 }

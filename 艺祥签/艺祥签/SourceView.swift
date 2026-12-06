@@ -424,7 +424,7 @@ struct SourceView: View {
         let buttonColor = activeJob != nil ? Brand.orange : (imported ? Brand.green : Brand.accent)
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 12) {
-                AppIconBadge(urlString: app.icon, size: 56)
+                AppIconBadge(urlString: app.icon, size: 56, baseURL: RepoSourceStore.shared.activeURL)
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 6) {
                         Text(app.name)
@@ -730,7 +730,7 @@ struct SourceListView: View {
             dismiss()
         } label: {
             HStack(spacing: 14) {
-                AppIconBadge(urlString: s.icon.isEmpty ? nil : s.icon, size: 62)
+                AppIconBadge(urlString: s.icon.isEmpty ? nil : s.icon, size: 62, baseURL: s.url)
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 6) {
                         Text(s.name)
@@ -921,7 +921,7 @@ struct RepoAppDetailSheet: View {
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 16) {
                     HStack(spacing: 14) {
-                        AppIconBadge(urlString: current.icon, size: 66)
+                        AppIconBadge(urlString: current.icon, size: 66, baseURL: RepoSourceStore.shared.activeURL)
                         VStack(alignment: .leading, spacing: 5) {
                             Text(current.name).font(.system(size: 16, weight: .semibold)).foregroundColor(Brand.textPrimary)
                             Text("v\(current.version ?? "1.0")  ·  \(repoCategoryName(current.category))")
@@ -1169,7 +1169,7 @@ struct DownloadTasksSheet: View {
 
     private func row(_ job: DownloadJob) -> some View {
         HStack(spacing: 12) {
-            AppIconBadge(urlString: job.icon.isEmpty ? nil : job.icon, size: 46)
+            AppIconBadge(urlString: job.icon.isEmpty ? nil : job.icon, size: 46, baseURL: RepoSourceStore.shared.activeURL)
             VStack(alignment: .leading, spacing: 5) {
                 Text(job.name)
                     .font(.system(size: 14.5, weight: .semibold))
@@ -1250,7 +1250,7 @@ struct DownloadProgressOverlay: View {
                                 style: StrokeStyle(lineWidth: 5, lineCap: .round))
                         .frame(width: 92, height: 92)
                         .rotationEffect(.degrees(-90))
-                    AppIconBadge(urlString: icon, size: 72)
+                    AppIconBadge(urlString: icon, size: 72, baseURL: RepoSourceStore.shared.activeURL)
                         .clipShape(Circle())
                 }
                 .padding(.top, 22)

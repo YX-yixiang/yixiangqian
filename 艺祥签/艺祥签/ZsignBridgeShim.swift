@@ -72,12 +72,21 @@ func yxq_unzip_meta(_ zipPath: String, _ destDir: String) -> Int32 {
 
 private func shouldExtractForMeta(_ name: String) -> Bool {
     let parts = name.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+    // IPA 顶层的 iTunesArtwork / icon.png：很多包（尤其别人签好的包）图标只在这里，
+    // 以前只解 Payload/*.app/ 根层，这类包一律读不出图标。
+    if parts.count == 1 {
+        let low = parts[0].lowercased()
+        if low.hasPrefix("itunesartwork") { return true }
+        if low == "icon.png" || low == "appicon.png" { return true }
+        return false
+    }
     guard parts.count >= 3, parts[0] == "Payload", parts[1].lowercased().hasSuffix(".app") else { return false }
     let rest = Array(parts.dropFirst(2))
     guard rest.count == 1 else { return false }
     let low = rest[0].lowercased()
     if low == "info.plist" { return true }
     if low == "itunesmetadata.plist" { return true }
+    if low.hasPrefix("itunesartwork") { return true }
     if low.hasSuffix(".png") { return true }
     return false
 }

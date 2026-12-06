@@ -202,10 +202,34 @@ final class IconCache {
         return img
     }
 
+    /// 图标地址规整：软件源里给的 icon 经常是相对路径（/icons/x.png、icons/x.png）、
+    /// 带中文或空格、或者前后有空格换行，直接 URL(string:) 会得到 nil，图标就永远是占位图。
+    /// 这里先按源地址补全，再做百分号转义。
+    static func resolveURL(_ raw: String, base: String? = nil) -> URL? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        if s.hasPrefix("//") { s = "https:" + s }
+        var u = URL(string: s)
+        if u == nil, let enc = s.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            u = URL(string: enc)
+        }
+        guard var url = u else { return nil }
+        if url.scheme == nil {
+            // 相对路径：拿源 JSON 的地址当基准
+            guard let b = base?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let bu = URL(string: b) ?? URL(string: b.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""),
+                  let joined = URL(string: s, relativeTo: bu)?.absoluteURL
+            else { return nil }
+            url = joined
+        }
+        guard ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return nil }
+        return url
+    }
+
     /// 本地已有就直接返回，没有才下载；下载成功落盘，下次秒开
-    func fetch(_ url: String) async -> UIImage? {
+    func fetch(_ url: String, base: String? = nil) async -> UIImage? {
         if let c = cached(url) { return c }
-        guard let u = URL(string: url), ["http", "https"].contains(u.scheme?.lowercased() ?? "") else { return nil }
+        guard let u = IconCache.resolveURL(url, base: base) else { return nil }
         var req = URLRequest(url: u)
         req.timeoutInterval = 15
         req.setValue("image/*", forHTTPHeaderField: "Accept")
@@ -227,9 +251,38 @@ final class IconCache {
 
 // MARK: - App 图标
 
+/// 图标落盘时记的是绝对路径，里面带 App 数据容器的 UUID。
+/// 自签 App 重新安装 / 换版本后容器 UUID 会变，旧路径全部失效，
+/// 表现就是「已导入和已下载的 App 图标全读不出来」。
+/// 这里按当前容器重新定位一次：先原路径，再拿 /Documents/ 之后的相对段拼到当前沙盒。
+func yxqResolveLocalImagePath(_ path: String?) -> String? {
+    guard let path, !path.isEmpty else { return nil }
+    let fm = FileManager.default
+    if fm.fileExists(atPath: path) { return path }
+    let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    if let r = path.range(of: "/Documents/") {
+        let rel = String(path[r.upperBound...])
+        let p = docs.appendingPathComponent(rel).path
+        if fm.fileExists(atPath: p) { return p }
+    }
+    let name = (path as NSString).lastPathComponent
+    for sub in ["Pending/icons", "Icons", "Signed/icons"] {
+        let p = docs.appendingPathComponent(sub).appendingPathComponent(name).path
+        if fm.fileExists(atPath: p) { return p }
+    }
+    return nil
+}
+
+/// 读本地图片：路径失效时自动按当前容器重定位
+func yxqLoadLocalImage(_ path: String?) -> UIImage? {
+    guard let p = yxqResolveLocalImagePath(path) else { return nil }
+    return UIImage(contentsOfFile: p)
+}
+
 struct AppIconBadge: View {
     let urlString: String?
     var size: CGFloat = 54
+    var baseURL: String? = nil
     @State private var image: UIImage?
 
     var body: some View {
@@ -252,7 +305,7 @@ struct AppIconBadge: View {
                 image = hit
                 return
             }
-            image = await IconCache.shared.fetch(urlString)
+            image = await IconCache.shared.fetch(urlString, base: baseURL)
         }
     }
 
@@ -274,7 +327,7 @@ struct PendingIconBadge: View {
 
     var body: some View {
         Group {
-            if let path = app.iconPath, let img = UIImage(contentsOfFile: path) {
+            if let img = yxqLoadLocalImage(app.iconPath) {
                 Image(uiImage: img)
                     .resizable()
                     .scaledToFill()
@@ -300,7 +353,7 @@ struct LocalImageBadge: View {
 
     var body: some View {
         Group {
-            if let path, let img = UIImage(contentsOfFile: path) {
+            if let img = yxqLoadLocalImage(path) {
                 Image(uiImage: img).resizable().scaledToFill()
             } else {
                 AppIconBadge(urlString: nil, size: size)

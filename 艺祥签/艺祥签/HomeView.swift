@@ -1601,12 +1601,14 @@ final class PluginDownloader: NSObject, ObservableObject, URLSessionDownloadDele
             raw = String(raw[rng.upperBound...])
         }
         let displayName = raw.isEmpty ? "plugin-\(id).dylib" : raw
-        let staged = FileManager.default.temporaryDirectory
-            .appendingPathComponent("yxq-plugin-\(UUID().uuidString)-\(displayName)")
+        // 以前把 UUID 拼进文件名（yxq-plugin-<UUID>-xxx.dylib），入库后插件名就变了。
+        // 改成放在 UUID 临时目录里、文件名保持原样，入库拿到的就是真实插件名。
+        let stageDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yxq-plugin-\(UUID().uuidString)", isDirectory: true)
+        let staged = stageDir.appendingPathComponent(displayName)
         do {
-            if FileManager.default.fileExists(atPath: staged.path) {
-                try? FileManager.default.removeItem(at: staged)
-            }
+            try? FileManager.default.removeItem(at: stageDir)
+            try FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
             try FileManager.default.copyItem(at: location, to: staged)
             let size = (try? FileManager.default.attributesOfItem(atPath: staged.path))?[.size] as? NSNumber
             if (size?.int64Value ?? 0) < 64 {
@@ -1620,13 +1622,11 @@ final class PluginDownloader: NSObject, ObservableObject, URLSessionDownloadDele
             }
             finish()
             Task { @MainActor in
-                defer { try? FileManager.default.removeItem(at: staged) }
+                defer { try? FileManager.default.removeItem(at: stageDir) }
                 do {
-                    try PluginStore.shared.add(fileURL: staged)
-                    if let file = PluginStore.shared.items.first {
-                        self.library[id] = file.fileName
-                        self.persistLibrary()
-                    }
+                    let added = try PluginStore.shared.add(fileURL: staged)
+                    self.library[id] = added.fileName
+                    self.persistLibrary()
                     self.progress[id] = nil
                     self.failures[id] = nil
                     self.revision += 1

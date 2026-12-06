@@ -909,23 +909,6 @@ struct SignOptionsSheet: View {
                 rowDivider
                 toggleRow("删除跳转URL", isOn: $opt.removeURLTypes)
                 rowDivider
-                toggleRow("按证书适配（装不上时开）", isOn: Binding(
-                    get: { UserDefaults.standard.bool(forKey: "yxq.adaptToProfile") },
-                    set: { v in
-                        UserDefaults.standard.set(v, forKey: "yxq.adaptToProfile")
-                        opt.adaptToProfile = v
-                    }))
-                rowDivider
-                toggleRow("保留原包名（优先于按证书适配）", isOn: Binding(
-                    get: { UserDefaults.standard.bool(forKey: "yxq.forceKeepOriginalId") },
-                    set: { v in
-                        UserDefaults.standard.set(v, forKey: "yxq.forceKeepOriginalId")
-                    }))
-                rowDivider
-                toggleRow("删除Plugins", isOn: $opt.removePlugins)
-                rowDivider
-                toggleRow("删除Watch", isOn: $opt.removeWatch)
-                rowDivider
                 toggleRow("移除设备限制", isOn: $opt.removeUISupported)
                 rowDivider
                 toggleRow("iPad 全屏", isOn: $opt.ipadFullScreen)
@@ -1488,7 +1471,7 @@ struct SignOptionsSheet: View {
 
     private var iconPreview: UIImage? {
         guard !opt.iconPath.isEmpty else { return nil }
-        return UIImage(contentsOfFile: opt.iconPath)
+        return yxqLoadLocalImage(opt.iconPath)
     }
 
     // MARK: 动作
@@ -1886,7 +1869,7 @@ struct SignedItemInfoSheet: View {
 
     @ViewBuilder
     private var signedIcon: some View {
-        if let path = item.iconPath, let img = UIImage(contentsOfFile: path) {
+        if let img = yxqLoadLocalImage(item.iconPath) {
             Image(uiImage: img)
                 .resizable().scaledToFill()
                 .frame(width: 74, height: 74)
