@@ -458,6 +458,11 @@ struct MeView: View {
                 title: "清理缓存", value: clearing ? "清理中…" : cacheText, chevron: false) {
                 clearCache()
             }
+            sep
+            row(icon: "doc.text.magnifyingglass", color: Brand.cyan,
+                title: "运行日志", value: "签名 / 打包 / 安装全过程", chevron: true) {
+                InstallLogPresenter.present()
+            }
         }
     }
 

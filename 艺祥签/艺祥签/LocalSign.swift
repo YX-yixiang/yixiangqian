@@ -61,6 +61,9 @@ struct LocalCert: Codable, Identifiable, Equatable {
     }
 }
 
+/// 打包器最后一次失败的具体原因，直接拼进错误提示，不用翻日志也能看到。
+var yxqPackFailReason = ""
+
 enum LocalSignError: LocalizedError {
     case noCert
     case badPassword
@@ -78,7 +81,10 @@ enum LocalSignError: LocalizedError {
         case .badProfile: return "描述文件缺失或无法解析"
         case .unzip: return "IPA 解压失败，文件可能损坏"
         case .signFailed(let s): return "本地签名失败：\(s)"
-        case .zip: return "签名后重新打包失败"
+        case .zip:
+            // 以前只报一句「打包失败」，用户看不到任何细节。把打包器记下的真实原因直接带进错误文案。
+            return yxqPackFailReason.isEmpty ? "签名后重新打包失败（详情见「我的 → 运行日志」）"
+                                           : "签名后重新打包失败：\(yxqPackFailReason)"
         case .fairPlay(let s): return "此 IPA 未砸壳：\(s) 仍是 App Store FairPlay 加密。重签后系统会因 sinf 校验失败拒装（错误码 61），换证书也没用。请先用砸壳后的包再签。"
         case .engineMissing: return "当前这个包还没启用本地签名引擎（zsign 静态库），下一版构建开启"
         }
@@ -1205,7 +1211,11 @@ final class LocalSigner {
             let outSize = ((try? FileManager.default.attributesOfItem(atPath: out.path))?[.size] as? NSNumber)?.intValue ?? 0
             InstallLog.shared.add("产物检查：\(entries.count) 个条目 · 起始 \(names.joined(separator: " | ")) · CodeResources \(hasCS ? "在包里" : "不在包里") · 包大小 \(ByteCountFormatter.string(fromByteCount: Int64(outSize), countStyle: .file))")
             // 一个条目都没有 = 打包失败，这种包递系统只会「闪一下图标」，直接报错别装
-            if entries.isEmpty { try? FileManager.default.removeItem(at: out); throw LocalSignError.zip }
+            if entries.isEmpty {
+                try? FileManager.default.removeItem(at: out)
+                yxqPackFailReason = "打出来的包一个条目都没有"
+                throw LocalSignError.zip
+            }
             iconBox.path = Self.exportIcon(app: app, destDir: signedDir, key: stamp)
             if usingWorkspace != nil { WorkspaceCache.clear(ipa) }
             return LocalSignResult(ipa: out,
@@ -2166,9 +2176,44 @@ final class LocalSigner {
     /// 打完必须自己把包读回来核对：Payload/、xxx.app/Info.plist、_CodeSignature/CodeResources 三样都在，
     /// 而且读回来的条目数和写进去的一致。少任何一样都算坏包，直接失败，绝不递给系统。
     static func pack(_ dir: URL, _ out: URL, level: Int32) -> Bool {
+        yxqPackFailReason = ""
+        // 大包（抖音 / 微信这类）最常见的失败是空间不够：解包一份 + 签名副本 + 输出 zip 同时在盘上。
+        // 先把现场量出来，失败时不用猜。
+        let free = ((try? FileManager.default.attributesOfFileSystem(forPath: dir.path))?[.systemFreeSize] as? NSNumber)?.int64Value ?? 0
+        var need: Int64 = 0
+        var fileCount = 0
+        if let en = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey], options: []) {
+            for case let u as URL in en {
+                let rv = try? u.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey])
+                if rv?.isDirectory == true { continue }
+                fileCount += 1
+                need += Int64(rv?.fileSize ?? 0)
+            }
+        }
+        InstallLog.shared.add("打包前：工作区 \(fileCount) 个文件 · 共 \(ByteCountFormatter.string(fromByteCount: need, countStyle: .file)) · 本机剩余 \(ByteCountFormatter.string(fromByteCount: free, countStyle: .file)) · 压缩等级 \(level)")
+        if free > 0, free < need {
+            InstallLog.shared.add("打包前警告：剩余空间比工作区还小，deflate 需要额外临时空间，很可能写不完")
+        }
+        if packOnce(dir, out, level: level) { return true }
+        // deflate 这条路失败时，退回不压缩再打一次。压缩临时文件、空间紧张这类问题都能绕开。
+        if level > 0 {
+            InstallLog.shared.add("打包失败，自动退回不压缩（stored）再试一次")
+            try? FileManager.default.removeItem(at: out)
+            if packOnce(dir, out, level: 0) {
+                InstallLog.shared.add("打包：退回 stored 后成功")
+                yxqPackFailReason = ""
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func packOnce(_ dir: URL, _ out: URL, level: Int32) -> Bool {
         let written = yxq_zip_stream(dir.path, out.path, level)
         guard written == 0 else {
-            InstallLog.shared.add("打包失败：写入返回 \(written)\(yxqZipLastError.isEmpty ? "" : " · \(yxqZipLastError)")")
+            let why = "写入返回 \(written)\(yxqZipLastError.isEmpty ? "" : " · \(yxqZipLastError)")"
+            yxqPackFailReason = why
+            InstallLog.shared.add("打包失败：" + why)
             return false
         }
         let raw = yxq_zip_list(out.path)
@@ -2185,6 +2230,7 @@ final class LocalSigner {
         if !hasCS { miss.append("_CodeSignature/CodeResources") }
         if names.count <= 1 { miss.append("条目数只有 \(names.count)") }
         InstallLog.shared.add("打包失败：缺 \(miss.joined(separator: "、"))，不递系统")
+        yxqPackFailReason = "包里缺 \(miss.joined(separator: "、"))"
         InstallLog.shared.add("打包失败现场：读回前 6 条 → \(names.prefix(6).joined(separator: " | "))")
         // 缺 CodeResources 基本都是签名引擎没真正签上，把 .app 根目录摊开看
         if !hasCS {
@@ -2353,6 +2399,12 @@ final class InstallLog {
 }
 
 enum InstallLogPresenter {
+    /// 随时可调用：签名 / 打包失败时直接把日志弹出来。
+    /// 以前只有「装过一次且进过后台」才自动弹，签名阶段失败根本没有任何入口能看到日志。
+    static func showNow() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { present() }
+    }
+
     static func topViewController() -> UIViewController? {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first,
@@ -2380,7 +2432,7 @@ final class InstallLogViewController: UIViewController {
 
         let title = UILabel()
         title.translatesAutoresizingMaskIntoConstraints = false
-        title.text = "安装诊断日志"
+        title.text = "运行日志 · 签名 / 打包 / 安装"
         title.font = .systemFont(ofSize: 17, weight: .semibold)
 
         let copy = UIButton(type: .system)

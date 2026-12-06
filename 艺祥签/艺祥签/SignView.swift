@@ -401,6 +401,8 @@ struct SignView: View {
                     installLocally(r.ipa, name: r.name, bundleId: r.bundleId, version: r.version)
                 } catch {
                     state.showToast(.init(text: error.localizedDescription, isError: true))
+                    InstallLog.shared.add("安装前重签失败：\(error.localizedDescription)")
+                    InstallLogPresenter.showNow()
                 }
             }
             return
@@ -678,9 +680,23 @@ struct SignOptionsSheet: View {
                         .brandCard(padding: 14)
                     }
                     if let errorText {
-                        Text(errorText).font(.system(size: 12.5)).foregroundColor(Brand.red)
-                            .lineSpacing(3)
-                            .brandCard(padding: 14)
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(errorText).font(.system(size: 12.5)).foregroundColor(Brand.red)
+                                .lineSpacing(3)
+                            Button {
+                                InstallLogPresenter.present()
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "doc.text.magnifyingglass")
+                                    Text("查看运行日志")
+                                }
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundColor(Brand.cyan)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .brandCard(padding: 14)
                     }
 
                     if !state.isRegistered {
@@ -1702,6 +1718,9 @@ struct SignOptionsSheet: View {
                 state.showToast(.init(text: opt.modifyOnly ? "修改完成，已保存" : "签名成功，已保存", isError: false))
             } catch {
                 errorText = error.localizedDescription
+                InstallLog.shared.add("签名失败：\(error.localizedDescription)")
+                // 失败时直接把诊断日志弹出来，不用用户去找入口
+                InstallLogPresenter.showNow()
             }
             working = false
         }
