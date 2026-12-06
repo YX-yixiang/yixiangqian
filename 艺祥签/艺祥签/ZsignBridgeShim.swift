@@ -286,6 +286,9 @@ func yxq_zip_list(_ zipPath: String) -> String {
 /// 无压缩 ZIP（stored）：流式写盘。几百 MB、上万条目的包也不会把内存吃爆。
 /// 旧实现是「每个文件整包读进内存 + 整份 zip 拼在一个 Data 里」，446MB 的小红书直接把条目丢掉，
 /// 打出来的 IPA iOS 读不了 —— 「装完图标消失」就是这么来的。
+/// 打包器最后一次失败/跳过条目的原因，pack 失败时打进日志，省得只知道一个返回码。
+var yxqZipLastError = ""
+
 /// 把一个文件压成 raw deflate（RFC1951，不带 zlib 头），写到 dst，返回压缩后字节数。
 /// 用 Compression 框架的 COMPRESSION_ZLIB —— 它产出的就是 ZIP method 8 需要的裸 deflate。
 /// 全程 1MB 进 / 64KB 出流式处理，几百 MB 的主程序也不吃内存。
@@ -333,9 +336,13 @@ private func yxq_deflate_file(_ src: URL, _ dst: URL) -> UInt64? {
 
 @discardableResult
 func yxq_zip_stream(_ baseDir: String, _ outIpa: String, _ level: Int32) -> Int32 {
+    yxqZipLastError = ""
     let fm = FileManager.default
     let base = URL(fileURLWithPath: baseDir, isDirectory: true)
-    guard let en = fm.enumerator(at: base, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else { return -1 }
+    guard let en = fm.enumerator(at: base, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else {
+        yxqZipLastError = "枚举目录失败：\(baseDir)"
+        return -1
+    }
     var items: [(rel: String, url: URL, isDir: Bool)] = []
     while let url = en.nextObject() as? URL {
         let rel = url.path.replacingOccurrences(of: base.path + "/", with: "")
@@ -344,10 +351,13 @@ func yxq_zip_stream(_ baseDir: String, _ outIpa: String, _ level: Int32) -> Int3
         items.append((rel, url, isDir))
     }
     items.sort { $0.rel < $1.rel }
-    if items.isEmpty { return -3 }
+    if items.isEmpty { yxqZipLastError = "工作区里一个文件都没有"; return -3 }
 
     fm.createFile(atPath: outIpa, contents: nil, attributes: nil)
-    guard let fh = try? FileHandle(forWritingTo: URL(fileURLWithPath: outIpa)) else { return -2 }
+    guard let fh = try? FileHandle(forWritingTo: URL(fileURLWithPath: outIpa)) else {
+        yxqZipLastError = "输出文件打不开：\(outIpa)"
+        return -2
+    }
 
     var offset: UInt64 = 0
     var central = Data()
@@ -360,9 +370,12 @@ func yxq_zip_stream(_ baseDir: String, _ outIpa: String, _ level: Int32) -> Int3
     }
 
     for item in items {
-        if failed { return -4 }
+        if failed { yxqZipLastError = "上一条目写失败，已中止：" + yxqZipLastError; return -4 }
         let name = item.isDir ? item.rel + "/" : item.rel
-        guard let nameData = name.data(using: .utf8), nameData.count < 0xFFFF else { continue }
+        guard let nameData = name.data(using: .utf8), nameData.count < 0xFFFF else {
+            yxqZipLastError = "文件名无法编码或超长，跳过：\(name)"
+            continue
+        }
         // 中文 / emoji 名一定要打 UTF-8 标志位，不然系统按 CP437 解码，解包找不到 Payload/xxx.app
         let flag: UInt16 = nameData.contains(where: { $0 >= 0x80 }) ? 0x0800 : 0
         let isLink = (try? item.url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink ?? false
@@ -398,7 +411,10 @@ func yxq_zip_stream(_ baseDir: String, _ outIpa: String, _ level: Int32) -> Int3
             crc = crc32(d)
         } else if !item.isDir {
             // 先确认文件真的能打开再写头，打不开就整条跳过，避免「写了头没写数据」把整包搞坏
-            guard let h = try? FileHandle(forReadingFrom: item.url) else { continue }
+            guard let h = try? FileHandle(forReadingFrom: item.url) else {
+                yxqZipLastError = "源文件打不开，跳过：\(item.rel)"
+                continue
+            }
             src = h
             size = UInt64(((try? h.seekToEnd()) ?? 0))
             try? h.seek(toOffset: 0)
@@ -449,6 +465,7 @@ func yxq_zip_stream(_ baseDir: String, _ outIpa: String, _ level: Int32) -> Int3
                 }
                 try? dh.close()
             } else {
+                yxqZipLastError = "压缩临时文件读不回来：\(item.rel)"
                 failed = true
             }
             try? fm.removeItem(at: defTmp)

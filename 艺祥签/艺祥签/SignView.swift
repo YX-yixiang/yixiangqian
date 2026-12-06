@@ -789,9 +789,22 @@ struct SignOptionsSheet: View {
         SectionCard(title: "应用设置") {
             VStack(spacing: 0) {
                 fieldRow(label: "名字") {
-                    TextField(app.name, text: $opt.displayName)
-                        .multilineTextAlignment(.trailing)
-                        .font(.system(size: 13)).foregroundColor(Brand.textPrimary)
+                    HStack(spacing: 6) {
+                        TextField(app.name, text: $opt.displayName)
+                            .multilineTextAlignment(.trailing)
+                            .font(.system(size: 13)).foregroundColor(Brand.textPrimary)
+                            .submitLabel(.done)
+                        if !opt.displayName.isEmpty && opt.displayName != app.name {
+                            Button {
+                                opt.displayName = app.name
+                            } label: {
+                                Text("还原")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(Brand.cyan)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                 }
                 rowDivider
 
@@ -1076,6 +1089,8 @@ struct SignOptionsSheet: View {
             loadNativePlugins(force: true)
             // AppID 默认填当前值，可随意改，改错了点「还原」
             if opt.bundleId.isEmpty { opt.bundleId = app.bundleId }
+            // 名字同样默认填真实名称（正常字色、可直接改），不再留灰色占位符
+            if opt.displayName.isEmpty { opt.displayName = app.name }
         }
         .onChange(of: pluginTab) { tab in
             if tab == 1 { loadNativePlugins() }

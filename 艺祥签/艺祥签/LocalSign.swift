@@ -2168,7 +2168,7 @@ final class LocalSigner {
     static func pack(_ dir: URL, _ out: URL, level: Int32) -> Bool {
         let written = yxq_zip_stream(dir.path, out.path, level)
         guard written == 0 else {
-            InstallLog.shared.add("打包失败：写入返回 \(written)")
+            InstallLog.shared.add("打包失败：写入返回 \(written)\(yxqZipLastError.isEmpty ? "" : " · \(yxqZipLastError)")")
             return false
         }
         let raw = yxq_zip_list(out.path)
@@ -2185,6 +2185,7 @@ final class LocalSigner {
         if !hasCS { miss.append("_CodeSignature/CodeResources") }
         if names.count <= 1 { miss.append("条目数只有 \(names.count)") }
         InstallLog.shared.add("打包失败：缺 \(miss.joined(separator: "、"))，不递系统")
+        InstallLog.shared.add("打包失败现场：读回前 6 条 → \(names.prefix(6).joined(separator: " | "))")
         // 缺 CodeResources 基本都是签名引擎没真正签上，把 .app 根目录摊开看
         if !hasCS {
             let payload = dir.appendingPathComponent("Payload")
