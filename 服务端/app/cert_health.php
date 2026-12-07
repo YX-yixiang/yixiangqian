@@ -167,14 +167,37 @@ function cert_health_ocsp(array $ins): array
     if ($bin === '') {
         $bin = '/usr/bin/openssl';
     }
-    $cmd = 'timeout 20 ' . escapeshellarg($bin) . ' ocsp'
+    $reqFile = $dir . '/ocsp_req_' . $tag . '.der';
+    $respFile = $dir . '/ocsp_resp_' . $tag . '.der';
+
+    // openssl 自带的 HTTP 客户端会被 Apple 直接 403，
+    // 所以只用它生成请求 / 解析响应，中间的 POST 交给 curl。
+    $gen = (string) @shell_exec('timeout 20 ' . escapeshellarg($bin) . ' ocsp'
         . ' -issuer ' . escapeshellarg($issFile)
         . ' -cert ' . escapeshellarg($leafFile)
-        . ' -url ' . escapeshellarg($ins['ocsp_url'])
-        . ' -noverify -resp_text 2>&1';
-    $raw = (string) @shell_exec($cmd);
+        . ' -no_nonce -reqout ' . escapeshellarg($reqFile) . ' 2>&1');
+    if (!is_file($reqFile) || filesize($reqFile) < 10) {
+        @unlink($leafFile);
+        @unlink($issFile);
+        return ['status' => 'unknown', 'message' => '生成 OCSP 请求失败：' . trim($gen), 'revoke_ts' => 0];
+    }
+    @shell_exec('timeout 25 curl -sS --max-time 20 -X POST'
+        . ' --data-binary @' . escapeshellarg($reqFile)
+        . ' -H ' . escapeshellarg('Content-Type: application/ocsp-request')
+        . ' -o ' . escapeshellarg($respFile)
+        . ' ' . escapeshellarg($ins['ocsp_url']) . ' 2>&1');
+    $raw = '';
+    if (is_file($respFile) && filesize($respFile) > 10) {
+        $raw = (string) @shell_exec('timeout 20 ' . escapeshellarg($bin) . ' ocsp'
+            . ' -respin ' . escapeshellarg($respFile)
+            . ' -resp_text -noverify'
+            . ' -issuer ' . escapeshellarg($issFile)
+            . ' -cert ' . escapeshellarg($leafFile) . ' 2>&1');
+    }
     @unlink($leafFile);
     @unlink($issFile);
+    @unlink($reqFile);
+    @unlink($respFile);
 
     $revokeTs = 0;
     if (preg_match('/Revocation Time:\s*([A-Za-z]{3}\s+\d+\s+[\d:]+\s+\d{4}\s+GMT)/', $raw, $m)) {
@@ -183,6 +206,14 @@ function cert_health_ocsp(array $ins): array
     if (preg_match('/Cert Status:\s*(good|revoked|unknown)/i', $raw, $m)) {
         $st = strtolower($m[1]);
         $msg = $st === 'revoked' ? 'Apple OCSP 返回已吊销' : ($st === 'good' ? 'Apple OCSP 返回正常' : 'Apple OCSP 返回未知');
+        if ($st === 'revoked') {
+            if ($revokeTs > 0) {
+                $msg .= '（' . date('Y-m-d H:i', $revokeTs) . '）';
+            }
+            if (preg_match('/Revocation Reason:\s*([^\r\n]+)/i', $raw, $rm)) {
+                $msg .= ' 原因 ' . trim($rm[1]);
+            }
+        }
         return ['status' => $st, 'message' => $msg, 'revoke_ts' => $revokeTs];
     }
     if (preg_match('/:\s*(good|revoked|unknown)\s*$/im', $raw, $m)) {
