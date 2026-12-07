@@ -172,6 +172,23 @@ function cert_api_endpoint_text(array $ep): string
     return trim((string) ($ep['name'] ?? '')) ?: ('接口 #' . (int) ($ep['id'] ?? 0));
 }
 
+/** 把站点返回的 base64（可能带换行 / dataURL 前缀）还原成二进制 */
+function cert_api_decode_blob(string $s): string
+{
+    $s = trim($s);
+    if ($s === '') {
+        return '';
+    }
+    if (stripos($s, 'base64,') !== false) {
+        $s = substr($s, stripos($s, 'base64,') + 7);
+    }
+    $bin = base64_decode($s, true);
+    if ($bin === false) {
+        $bin = base64_decode(preg_replace('/\s+/', '', $s), true);
+    }
+    return is_string($bin) ? $bin : '';
+}
+
 /**
  * 登录态接口：用账号密码登录，保存并复用 Cookie。
  *
@@ -863,7 +880,7 @@ function cert_api_collect_payload_nodes($data, array &$nodes, int $depth = 0): v
  * 按 UDID 把所有证书站里能拿到的证书（p12 + mobileprovision）全部收集出来。
  * 有的设备在多个站点都有证书，这里一本都不漏；只在内存里返回 base64，不落盘。
  */
-function cert_api_collect_certs(string $udid): array
+function cert_api_collect_certs(string $udid, bool $forceHealth = false, bool $includeHidden = false): array
 {
     $udid = strtoupper(trim($udid));
     if ($udid === '' || !preg_match('/^[0-9A-F-]{8,64}$/', $udid)) {
@@ -900,9 +917,29 @@ function cert_api_collect_certs(string $udid): array
             }
             $meta = cert_api_payload_meta($node);
             $state = cert_api_state_of(true, $meta, '');
+
+            // 站点说「正常」不算数：直接问 Apple OCSP 拿真实吊销状态，
+            // 并按证书签发时间算年龄，超过 365 天 / 已过期的一律不再显示。
+            $mpBin = cert_api_decode_blob($mp);
+            $health = $mpBin !== '' ? cert_health_check($mpBin, 21600, $forceHealth) : ['ok' => false];
+            if (!empty($health['ok']) && !$includeHidden && !cert_health_visible($health)) {
+                continue;
+            }
+            if (!empty($health['ok']) && in_array($health['state'], ['revoked', 'expired', 'expiring', 'too_old', 'valid'], true)) {
+                $state = ['status' => $health['state'], 'label' => $health['label']];
+            }
+
             $name = trim((string) ($node['name'] ?? ($node['pname'] ?? ($node['cert_name'] ?? ''))));
             if ($name === '') {
                 $name = cert_api_endpoint_text($ep);
+            }
+            $expireAt = $meta['expire_at'];
+            $daysLeft = $meta['expire_ts'] !== null
+                ? (int) floor(($meta['expire_ts'] - time()) / 86400)
+                : null;
+            if (!empty($health['ok']) && !empty($health['expire_at'])) {
+                $expireAt = $health['expire_at'];
+                $daysLeft = $health['days_left'];
             }
             $out[] = [
                 'id'          => (string) ($node['device_id'] ?? ($node['id'] ?? '')),
@@ -913,11 +950,13 @@ function cert_api_collect_certs(string $udid): array
                 'password'    => $pwd,
                 'state'       => $state['status'],
                 'state_label' => $state['label'],
-                'expire_at'   => $meta['expire_at'],
-                'days_left'   => $meta['expire_ts'] !== null
-                    ? (int) floor(($meta['expire_ts'] - time()) / 86400)
-                    : null,
-                'size'        => strlen((string) base64_decode($p12, true)) + strlen((string) base64_decode($mp, true)),
+                'expire_at'   => $expireAt,
+                'days_left'   => $daysLeft,
+                'issued_at'   => (string) ($health['issued_at'] ?? ''),
+                'age_days'    => $health['age_days'] ?? null,
+                'ocsp_status' => (string) ($health['ocsp_status'] ?? ''),
+                'checked_at'  => (string) ($health['checked_at'] ?? ''),
+                'size'        => strlen((string) base64_decode($p12, true)) + strlen($mpBin),
             ];
         }
     }
@@ -1667,6 +1706,23 @@ function cert_api_status_check(string $udid, int $endpointId = 0): array
             'http_code'   => (int) ($s['http_code'] ?? 0),
         ];
     }
+    // 站点文字之外，再把每本证书拿去问 Apple OCSP，逐本列出真实状态
+    foreach (cert_api_collect_certs($udid, true, true) as $c) {
+        $list[] = [
+            'id'          => 0,
+            'name'        => '真实检测 · ' . (string) $c['name'],
+            'cert_name'   => (string) $c['source'],
+            'has_cert'    => true,
+            'cert_id'     => (string) $c['id'],
+            'expire_at'   => (string) $c['expire_at'],
+            'days_left'   => $c['days_left'],
+            'state'       => (string) $c['state'],
+            'state_label' => (string) $c['state_label']
+                . ($c['age_days'] !== null ? '（已签发 ' . (int) $c['age_days'] . ' 天）' : ''),
+            'message'     => 'Apple OCSP：' . (string) ($c['ocsp_status'] ?: 'unknown'),
+            'http_code'   => 200,
+        ];
+    }
     return [
         'udid'    => $udid,
         'list'    => $list,
@@ -1679,56 +1735,88 @@ function cert_api_status_check(string $udid, int $endpointId = 0): array
 function cert_api_public_lookup(string $udid): array
 {
     $udid = strtoupper(trim($udid));
-    $local = cert_check_by_udid($udid);
+    $certs = [];
     $count = 0;
     $expired = 0;
     $bestTs = 0;
-    $certs = [];
-    $seenFp = [];
 
-    $push = function (?int $ts, string $blob, string $fp = '') use (&$certs, &$count, &$expired, &$bestTs, &$seenFp) {
-        if ($fp !== '' && isset($seenFp[$fp])) {
-            return;
+    // 以真实证书为准：状态来自 Apple OCSP，签发超 365 天 / 已过期的不再显示
+    foreach (cert_api_collect_certs($udid, false, true) as $c) {
+        $h = ['ok' => true, 'too_old' => ($c['state'] === 'too_old'), 'expired' => ($c['state'] === 'expired')];
+        if (!cert_health_visible($h)) {
+            continue;
         }
-        if ($fp !== '') {
-            $seenFp[$fp] = true;
-        }
-        $bad = ($ts !== null && $ts > 0 && $ts < time())
-            || preg_match('/过期|失效|注销|封禁|吊销|撤销|revoked|expired|invalid/i', $blob);
-        $days = $ts !== null && $ts > 0 ? (int) floor(($ts - time()) / 86400) : null;
-        if ($bad) {
+        $ts = $c['expire_at'] ? (strtotime((string) $c['expire_at']) ?: 0) : 0;
+        $days = $c['days_left'] === null ? null : (int) $c['days_left'];
+        if ($c['state'] === 'revoked') {
             $expired++;
             $certs[] = [
-                'state'       => 'expired',
-                'state_label' => '已失效',
+                'state'       => 'revoked',
+                'state_label' => '已吊销',
                 'expire_at'   => $ts ? date('Y-m-d', $ts) : '',
                 'days_left'   => $days,
             ];
-            return;
+            continue;
         }
         $count++;
-        if ($ts !== null && $ts > 0 && ($bestTs === 0 || $ts < $bestTs)) {
+        if ($ts > 0 && ($bestTs === 0 || $ts < $bestTs)) {
             $bestTs = $ts;
         }
-        $state = ($days !== null && $days <= 7) ? 'expiring' : 'valid';
         $certs[] = [
-            'state'       => $state,
-            'state_label' => $state === 'expiring' ? '即将到期' : '正常',
+            'state'       => $c['state'] === 'expiring' ? 'expiring' : 'valid',
+            'state_label' => $c['state'] === 'expiring' ? '即将到期' : '正常',
             'expire_at'   => $ts ? date('Y-m-d', $ts) : '',
             'days_left'   => $days,
         ];
-    };
-
-    if (!empty($local['has_cert'])) {
-        $push(null, '');
     }
-    foreach (cert_api_check_all($udid) as $s) {
-        if (($s['has_cert'] ?? null) !== true) {
-            continue;
+
+    // 站点都拿不到完整证书时，退回原来的「有没有 + 到期时间」摘要
+    if (!$certs) {
+        $local = cert_check_by_udid($udid);
+        $seenFp = [];
+        $push = function (?int $ts, string $blob, string $fp = '') use (&$certs, &$count, &$expired, &$bestTs, &$seenFp) {
+            if ($fp !== '' && isset($seenFp[$fp])) {
+                return;
+            }
+            if ($fp !== '') {
+                $seenFp[$fp] = true;
+            }
+            $bad = ($ts !== null && $ts > 0 && $ts < time())
+                || preg_match('/过期|失效|注销|封禁|吊销|撤销|revoked|expired|invalid/i', $blob);
+            $days = $ts !== null && $ts > 0 ? (int) floor(($ts - time()) / 86400) : null;
+            if ($bad) {
+                $expired++;
+                $certs[] = [
+                    'state'       => 'expired',
+                    'state_label' => '已失效',
+                    'expire_at'   => $ts ? date('Y-m-d', $ts) : '',
+                    'days_left'   => $days,
+                ];
+                return;
+            }
+            $count++;
+            if ($ts !== null && $ts > 0 && ($bestTs === 0 || $ts < $bestTs)) {
+                $bestTs = $ts;
+            }
+            $state = ($days !== null && $days <= 7) ? 'expiring' : 'valid';
+            $certs[] = [
+                'state'       => $state,
+                'state_label' => $state === 'expiring' ? '即将到期' : '正常',
+                'expire_at'   => $ts ? date('Y-m-d', $ts) : '',
+                'days_left'   => $days,
+            ];
+        };
+        if (!empty($local['has_cert'])) {
+            $push(null, '');
         }
-        $ts = isset($s['expire_ts']) ? (int) $s['expire_ts'] : 0;
-        $blob = (string) ($s['state_text'] ?? '') . ' ' . (string) ($s['message'] ?? '');
-        $push($ts > 0 ? $ts : null, $blob, (string) ($s['cert_fp'] ?? ''));
+        foreach (cert_api_check_all($udid) as $s) {
+            if (($s['has_cert'] ?? null) !== true) {
+                continue;
+            }
+            $ts = isset($s['expire_ts']) ? (int) $s['expire_ts'] : 0;
+            $blob = (string) ($s['state_text'] ?? '') . ' ' . (string) ($s['message'] ?? '');
+            $push($ts > 0 ? $ts : null, $blob, (string) ($s['cert_fp'] ?? ''));
+        }
     }
 
     // 到期时间从近到远排，快到期 / 已失效的排在前面
