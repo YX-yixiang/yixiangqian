@@ -3592,18 +3592,19 @@ final class UdidFetcher: ObservableObject {
     /// 芒果签也是这么干的（refreshUDIDFromEmbeddedProvision），完全不用装描述文件、不用联网。
     func candidatesFromCerts() -> [String] {
         var set = Set<String>()
-        var urls: [URL] = []
-        for c in LocalCertStore.shared.items {
-            let p = c.provResolved
-            if !p.isEmpty { urls.append(URL(fileURLWithPath: p)) }
-        }
+        // 直接扫沙盒里的描述文件自行解析，不碰 LocalCertStore 的主线程隔离接口
         let dir = LocalCertStore.certsDir
-        if let all = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
-            urls += all.filter { $0.pathExtension.lowercased() == "mobileprovision" }
-        }
-        for u in urls {
-            guard let info = try? LocalCertStore.parseProvision(u) else { continue }
-            for d in info.deviceList where Self.looksLikeUDID(d) {
+        let all = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        for u in all where u.pathExtension.lowercased() == "mobileprovision" {
+            guard let data = try? Data(contentsOf: u) else { continue }
+            guard let s = data.range(of: Data("<?xml".utf8)),
+                  let e = data.range(of: Data("</plist>".utf8)),
+                  s.lowerBound < e.upperBound else { continue }
+            let plist = data.subdata(in: s.lowerBound..<e.upperBound)
+            guard let obj = try? PropertyListSerialization.propertyList(from: plist, options: [], format: nil),
+                  let dict = obj as? [String: Any],
+                  let devices = dict["ProvisionedDevices"] as? [String] else { continue }
+            for d in devices where Self.looksLikeUDID(d) {
                 set.insert(d.trimmingCharacters(in: .whitespacesAndNewlines))
             }
         }
