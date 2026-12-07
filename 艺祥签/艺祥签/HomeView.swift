@@ -282,6 +282,10 @@ struct ToolsView: View {
                 state.requestAuth(reason: "获取本机 UDID 前必须先注册账号", action: "udid")
                 return
             }
+            if UdidFetcher.shared.readFromCerts() {
+                state.showToast(.init(text: "已从证书读到 UDID：\(UdidFetcher.shared.udid)", isError: false))
+                return
+            }
             if let url = UdidFetcher.shared.beginFetch() {
                 UIApplication.shared.open(url)
             } else {
@@ -1228,6 +1232,10 @@ private struct UdidToolView: View {
     private func openFetchPage() {
         guard state.isRegistered else {
             state.requestAuth(reason: "获取本机 UDID 前必须先注册账号", action: "udid")
+            return
+        }
+        if fetcher.readFromCerts() {
+            state.showToast(.init(text: "已从证书读到 UDID：\(fetcher.udid)", isError: false))
             return
         }
         guard let url = fetcher.beginFetch() else {

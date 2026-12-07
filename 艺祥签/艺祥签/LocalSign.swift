@@ -3563,12 +3563,61 @@ final class UdidFetcher: ObservableObject {
         return nil
     }
 
-    /// 优先走本机回传（不用登录、装完自动回 App），本地服务起不来再退回服务端中转
+    /// 优先走本机回传（不用登录、装完自动回 App），本地服务起不来再退回服务端中转。
+    /// iOS 15 及更低：去「设置」装描述文件时 App 会被系统冻结，本机 127.0.0.1 的监听 accept 不了，
+    /// 描述文件回传必然失败 —— 这就是旧系统上「获取 UDID 一直没反应」的原因。
+    /// 旧系统改走服务端中转：回传落到服务器，页面再用 URL Scheme 把 UDID 送回 App，全程不依赖 App 存活。
     func beginFetch() -> URL? {
+        let major = Int(UIDevice.current.systemVersion.split(separator: ".").first.map(String.init) ?? "0") ?? 0
+        if major > 0, major < 16 {
+            InstallLog.shared.add("获取 UDID：iOS \(major)，本机回传在旧系统上会被挂起，改走服务端中转")
+            if let remote = startRemote() { return remote }
+            return start()
+        }
         if let local = start() {
             return local
         }
         return startRemote()
+    }
+
+    /// UDID 形态：老设备 40 位十六进制，A12 及以后是 00008xxx-xxxxxxxxxxxxxxxx（25 位带一个连字符）
+    static func looksLikeUDID(_ s: String) -> Bool {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.count == 40, t.allSatisfy({ $0.isHexDigit }) { return true }
+        if t.count == 25, t.filter({ $0 == "-" }).count == 1 { return true }
+        return false
+    }
+
+    /// 已导入证书的描述文件里就带着被授权设备的 UDID 清单，只有一台时基本就是本机。
+    /// 芒果签也是这么干的（refreshUDIDFromEmbeddedProvision），完全不用装描述文件、不用联网。
+    func candidatesFromCerts() -> [String] {
+        var set = Set<String>()
+        var urls: [URL] = []
+        for c in LocalCertStore.shared.items {
+            let p = c.provResolved
+            if !p.isEmpty { urls.append(URL(fileURLWithPath: p)) }
+        }
+        let dir = LocalCertStore.certsDir
+        if let all = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+            urls += all.filter { $0.pathExtension.lowercased() == "mobileprovision" }
+        }
+        for u in urls {
+            guard let info = try? LocalCertStore.parseProvision(u) else { continue }
+            for d in info.deviceList where Self.looksLikeUDID(d) {
+                set.insert(d.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+        }
+        return Array(set).sorted()
+    }
+
+    /// 描述文件里只有一台设备时直接认定为本机；多台时不猜，交给界面让用户选
+    @discardableResult
+    func readFromCerts() -> Bool {
+        let list = candidatesFromCerts()
+        guard list.count == 1, let one = list.first else { return false }
+        save(one, info: "来自已导入证书的描述文件")
+        InstallLog.shared.add("获取 UDID：从已导入证书的描述文件直接读到 \(one)")
+        return true
     }
 
     /// 服务端 HTTPS 安装页：和 udid.9-39.cn 一样，页面里点按钮才跳 .mobileconfig，避免直接落到回传页。

@@ -16,6 +16,8 @@ struct MeView: View {
     @ObservedObject private var udidFetcher = UdidFetcher.shared
     @ObservedObject private var certs = LocalCertStore.shared
     @State private var showUdidHelp = false
+    @State private var showCertUdidPicker = false
+    @State private var certUdidCandidates: [String] = []
     @State private var showManualUdid = false
     @State private var showCert = false
     @State private var showAccountEdit = false
@@ -70,6 +72,7 @@ struct MeView: View {
         .sheet(isPresented: $showTheme) { themeSheet }
         .sheet(isPresented: $showLaunch) { launchSheet }
         .sheet(isPresented: $showUdidHelp) { udidHelpSheet }
+        .sheet(isPresented: $showCertUdidPicker) { certUdidPicker }
         .sheet(isPresented: $showManualUdid) { manualUdidSheet }
         .sheet(isPresented: $showCert) { CertView() }
         .sheet(isPresented: $showAccountEdit) { AccountEditView() }
@@ -243,6 +246,11 @@ struct MeView: View {
             state.requestAuth(reason: "获取本机 UDID 前必须先注册账号", action: "udid")
             return
         }
+        // 已导入证书的描述文件里就有设备清单，只有一台时直接用，不必再装描述文件
+        if UdidFetcher.shared.readFromCerts() {
+            state.showToast(.init(text: "已从证书读到 UDID：\(UdidFetcher.shared.udid)", isError: false))
+            return
+        }
         guard let url = UdidFetcher.shared.beginFetch() else {
             state.showToast(.init(text: "服务端地址无效，请检查网络", isError: true))
             return
@@ -258,6 +266,51 @@ struct MeView: View {
         }
         UIPasteboard.general.string = effectiveUdid
         state.showToast(.init(text: "UDID 已复制", isError: false))
+    }
+
+    /// 描述文件里授权了多台设备时，让用户自己点哪一台是本机
+    private var certUdidPicker: some View {
+        AppNavigation {
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("已导入的描述文件里授权了 \(certUdidCandidates.count) 台设备，点一下哪台是本机。")
+                        .font(.system(size: 13))
+                        .foregroundColor(Brand.textSecond)
+                        .lineSpacing(3)
+                    ForEach(certUdidCandidates, id: \.self) { one in
+                        Button {
+                            UdidFetcher.shared.save(one, info: "来自已导入证书的描述文件")
+                            state.showToast(.init(text: "已设为本机 UDID", isError: false))
+                            showCertUdidPicker = false
+                            showUdidHelp = false
+                        } label: {
+                            HStack {
+                                Text(one)
+                                    .font(.system(size: 12.5, design: .monospaced))
+                                    .foregroundColor(Brand.textPrimary)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(Brand.textMuted)
+                            }
+                            .padding(14)
+                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Brand.card))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(18)
+            }
+            .background(Brand.bgGradient.ignoresSafeArea())
+            .navigationTitle("选择本机 UDID")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { showCertUdidPicker = false }.foregroundColor(Brand.cyan)
+                }
+            }
+        }
+        .yxqDetents(medium: true, large: true)
     }
 
     private var udidHelpSheet: some View {
@@ -304,6 +357,29 @@ struct MeView: View {
                                 showUdidHelp = false
                             }
                         }
+                    }
+
+                    // 装描述文件走不通时的两条备用路：从证书直接读、换服务器中转重来
+                    PrimaryButton(title: "从已导入证书读取", systemImage: "doc.badge.gearshape") {
+                        let list = UdidFetcher.shared.candidatesFromCerts()
+                        if list.isEmpty {
+                            state.showToast(.init(text: "已导入的描述文件里没有设备清单（企业证书不带清单）", isError: true))
+                        } else if list.count == 1 {
+                            UdidFetcher.shared.readFromCerts()
+                            state.showToast(.init(text: "已获取：\(list[0])", isError: false))
+                            showUdidHelp = false
+                        } else {
+                            certUdidCandidates = list
+                            showCertUdidPicker = true
+                        }
+                    }
+
+                    PrimaryButton(title: "改用服务器中转重试", systemImage: "arrow.triangle.2.circlepath") {
+                        guard let url = UdidFetcher.shared.startRemote() else {
+                            state.showToast(.init(text: "需要先登录账号才能用服务器中转", isError: true))
+                            return
+                        }
+                        UIApplication.shared.open(url)
                     }
                 }
                 .padding(18)
