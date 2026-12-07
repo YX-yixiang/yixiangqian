@@ -1072,24 +1072,11 @@ final class LocalSigner {
         }
         if options.multiOpen && !bidText.isEmpty { bidText += ".duokai" }
 
-        // iOS 15 及更早的硬校验：描述文件绑定的是固定 AppID（不含通配）时，包的 CFBundleIdentifier
-        // 必须等于这个 AppID，否则系统装完也不让启动 —— 表现就是「装上了，一点就退」。
-        // Apple TN2242 明确写了 App ID 与 Bundle ID 必须一致，只有通配 AppID 才允许任意包名。
-        // iOS 16+ 实测容忍两者不一致（LC 的小红书、我们的抖音都是保留原包名装上用起来的），
-        // 所以这条兼容只在 iOS 15 及更低的机器上生效，新系统上的签名结果一个字不改。
-        if !options.modifyOnly, !provAppIdText.isEmpty, !provAppIdText.contains("*") {
-            let sysMajor = Int(UIDevice.current.systemVersion.split(separator: ".").first.map(String.init) ?? "0") ?? 0
-            let suffix = provAppIdText.split(separator: ".").dropFirst().joined(separator: ".")
-            if sysMajor > 0, sysMajor < 16, !suffix.isEmpty, bidText != suffix {
-                InstallLog.shared.add("iOS \(sysMajor) 兼容：描述文件绑定固定 AppID \(provAppIdText)，包名 \(bidText.isEmpty ? "原包 id" : bidText) 与它不一致，旧系统会拒绝启动")
-                bidText = suffix
-                options.bundleId = suffix
-                options.removePlugins = true
-                options.removeWatch = true
-                InstallLog.shared.add("iOS \(sysMajor) 兼容：包名已对齐为 \(suffix)，并移除扩展与 Watch（固定 AppID 不授权扩展的标识）")
-                InstallLog.shared.add("注意：固定 AppID 的证书在 iOS \(sysMajor) 上只占一个包名，同一本证书签的多个 App 会互相覆盖；要多 App 共存需要通配描述文件的证书")
-            }
-        }
+        // 1.9.0 曾在 iOS 15 上把包名强行改成描述文件的 AppID，理由是「固定 AppID 必须与包名一致」。
+        // 这条判断是错的：实测 LC 签的小红书，描述文件绑定 5D8JLV25B6.app.parsnip6330.badger9708，
+        // 包名仍是 com.xingin.discover，签名里的 application-identifier 也仍是描述文件那个，两者不一致照样能用。
+        // 芒果签、轻松签同样是保留原包名签的。强行改名只会让同一本证书签的多个 App 互相覆盖，
+        // 所以这里彻底撤掉，任何系统上都保留原包名，与已验证的主链路一致。
         let bid = bidText
 
         // 只有真的把包名改成描述文件 AppID 时才存在「一个包名名额」的问题：
