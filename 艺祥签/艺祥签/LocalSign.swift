@@ -3490,6 +3490,9 @@ final class UdidFetcher: ObservableObject {
     private var installURL = ""
     private var profileURL = ""
     private var pollTask: Task<Void, Never>?
+    /// 监听和收包都放在独立队列上：去「设置」装描述文件时 App 进后台，主队列会被压住，
+    /// 放主队列上就收不到系统发来的回传。芒果签也是独立线程跑本地服务。
+    private let queue = DispatchQueue(label: "yxq.udid.server", qos: .userInitiated)
 
     private init() {}
 
@@ -3526,14 +3529,19 @@ final class UdidFetcher: ObservableObject {
             guard let p = NWEndpoint.Port(rawValue: candidate),
                   let l = try? NWListener(using: .tcp, on: p) else { continue }
             var ready = false
+            let readyLock = NSLock()
             l.stateUpdateHandler = { (st: NWListener.State) in
-                if case .ready = st { ready = true }
+                if case .ready = st { readyLock.lock(); ready = true; readyLock.unlock() }
             }
             l.newConnectionHandler = { [weak self] conn in self?.handle(conn) }
-            l.start(queue: .main)
+            l.start(queue: queue)
             let deadline = Date().addingTimeInterval(2)
-            while !ready && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
-            if ready {
+            var isReady = false
+            while !isReady && Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+                readyLock.lock(); isReady = ready; readyLock.unlock()
+            }
+            if isReady {
                 listener = l
                 port = candidate
                 running = true
@@ -3550,21 +3558,10 @@ final class UdidFetcher: ObservableObject {
         return nil
     }
 
-    /// 优先走本机回传（不用登录、装完自动回 App），本地服务起不来再退回服务端中转。
-    /// iOS 15 及更低：去「设置」装描述文件时 App 会被系统冻结，本机 127.0.0.1 的监听 accept 不了，
-    /// 描述文件回传必然失败 —— 这就是旧系统上「获取 UDID 一直没反应」的原因。
-    /// 旧系统改走服务端中转：回传落到服务器，页面再用 URL Scheme 把 UDID 送回 App，全程不依赖 App 存活。
+    /// 获取 UDID 全程本地：本机起服务 → Safari 下载描述文件 → 设置里安装 → 系统把 UDID POST 回本机
+    /// → 本机用 301 跳转把 App 拉起来。任何系统都不走服务器，和签名、安装一样留在本机完成。
     func beginFetch() -> URL? {
-        let major = Int(UIDevice.current.systemVersion.split(separator: ".").first.map(String.init) ?? "0") ?? 0
-        if major > 0, major < 16 {
-            InstallLog.shared.add("获取 UDID：iOS \(major)，本机回传在旧系统上会被挂起，改走服务端中转")
-            if let remote = startRemote() { return remote }
-            return start()
-        }
-        if let local = start() {
-            return local
-        }
-        return startRemote()
+        return start()
     }
 
     /// UDID 形态：老设备 40 位十六进制，A12 及以后是 00008xxx-xxxxxxxxxxxxxxxx（25 位带一个连字符）
@@ -3608,9 +3605,12 @@ final class UdidFetcher: ObservableObject {
         return true
     }
 
-    /// 服务端 HTTPS 安装页：和 udid.9-39.cn 一样，页面里点按钮才跳 .mobileconfig，避免直接落到回传页。
-    /// UDID 由 udid_post.php 回传，App 用同一 token 轮询 udid_get.php。
+    /// 已停用：获取 UDID 一律本机完成，不经服务器。保留函数壳只为兼容旧调用点，永远返回 nil。
     func startRemote() -> URL? {
+        return nil
+    }
+
+    private func startRemoteLegacy() -> URL? {
         stop()
         guard let userToken = APIClient.shared.token, !userToken.isEmpty else { return nil }
         token = Self.makeToken()
@@ -3726,8 +3726,8 @@ final class UdidFetcher: ObservableObject {
     }
 
     private func handle(_ conn: NWConnection) {
-        conn.start(queue: .main)
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, _, _ in
+        conn.start(queue: queue)
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 262144) { [weak self] data, _, _, _ in
             guard let self, let data else { conn.cancel(); return }
             let text = String(data: data, encoding: .utf8) ?? ""
             let firstLine = text.split(separator: "\r\n").first.map(String.init) ?? ""
@@ -3760,6 +3760,7 @@ final class UdidFetcher: ObservableObject {
                             DispatchQueue.main.async {
                                 self.save(id, info: info, product: product, serial: serial)
                                 UIPasteboard.general.string = id
+                                self.endKeepAlive()
                             }
                             var comps = URLComponents()
                             comps.scheme = "yixiangqian"
@@ -3772,6 +3773,15 @@ final class UdidFetcher: ObservableObject {
                             appURL = comps.string ?? "yixiangqian://udid?udid=\(id)"
                         }
                     }
+                }
+                // 关键：Profile Service 的回传必须用 301 跳转应答，Location 指向 App 的 URL Scheme。
+                // 之前这里回的是 200 + HTML，系统拿不到跳转就判定「无效的描述文件」，
+                // 装是装上了、UDID 也收到了，但设置里报错而且不会自动跳回 App。
+                // 回 301 之后：设置显示安装成功，并直接按 Location 把艺祥签拉起来。
+                if !shown.isEmpty {
+                    let head = "HTTP/1.1 301 Moved Permanently\r\nLocation: \(appURL)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    conn.send(content: Data(head.utf8), completion: .contentProcessed { _ in conn.cancel() })
+                    return
                 }
                 let html = Self.landingHTML(installed: true, profileURL: self.profileURL, udid: shown, appURL: appURL)
                 self.sendHTML(conn, html: html)

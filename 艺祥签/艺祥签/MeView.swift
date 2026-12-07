@@ -82,10 +82,8 @@ struct MeView: View {
             await refreshCacheSize()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
-            Task {
-                await UdidFetcher.shared.refreshRemote()
-                if !udidFetcher.udid.isEmpty { showUdidHelp = false }
-            }
+            // 回到前台只看本机有没有收到回传，不向服务器查询
+            if !udidFetcher.udid.isEmpty { showUdidHelp = false }
         }
     }
 
@@ -252,7 +250,7 @@ struct MeView: View {
             return
         }
         guard let url = UdidFetcher.shared.beginFetch() else {
-            state.showToast(.init(text: "服务端地址无效，请检查网络", isError: true))
+            state.showToast(.init(text: "本机服务没起来，请稍后重试", isError: true))
             return
         }
         showUdidHelp = true
@@ -347,19 +345,17 @@ struct MeView: View {
                         .foregroundColor(Brand.textMuted)
                         .lineSpacing(3)
 
-                    PrimaryButton(title: "检查 UDID", systemImage: "checkmark.circle") {
-                        Task {
-                            await UdidFetcher.shared.refreshRemote()
-                            if udidFetcher.udid.isEmpty {
-                                state.showToast(.init(text: "还没收到 UDID，确认描述文件已装完，或手动填写", isError: true))
-                            } else {
-                                state.showToast(.init(text: "已获取：\(udidFetcher.udid)", isError: false))
-                                showUdidHelp = false
-                            }
+                    PrimaryButton(title: "我已装好，重新检查", systemImage: "checkmark.circle") {
+                        // 只查本机已经收到的结果，不联网、不问服务器
+                        if udidFetcher.udid.isEmpty {
+                            state.showToast(.init(text: "本机还没收到回传，确认描述文件已装完，或点下面重新获取", isError: true))
+                        } else {
+                            state.showToast(.init(text: "已获取：\(udidFetcher.udid)", isError: false))
+                            showUdidHelp = false
                         }
                     }
 
-                    // 装描述文件走不通时的两条备用路：从证书直接读、换服务器中转重来
+                    // 装描述文件走不通时的两条备用路，都在本机完成
                     PrimaryButton(title: "从已导入证书读取", systemImage: "doc.badge.gearshape") {
                         let list = UdidFetcher.shared.candidatesFromCerts()
                         if list.isEmpty {
@@ -374,9 +370,9 @@ struct MeView: View {
                         }
                     }
 
-                    PrimaryButton(title: "改用服务器中转重试", systemImage: "arrow.triangle.2.circlepath") {
-                        guard let url = UdidFetcher.shared.startRemote() else {
-                            state.showToast(.init(text: "需要先登录账号才能用服务器中转", isError: true))
+                    PrimaryButton(title: "重新获取（本机）", systemImage: "arrow.triangle.2.circlepath") {
+                        guard let url = UdidFetcher.shared.beginFetch() else {
+                            state.showToast(.init(text: "本机服务没起来，请稍后重试", isError: true))
                             return
                         }
                         UIApplication.shared.open(url)

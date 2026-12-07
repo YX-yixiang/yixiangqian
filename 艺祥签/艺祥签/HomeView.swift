@@ -1239,7 +1239,7 @@ private struct UdidToolView: View {
             return
         }
         guard let url = fetcher.beginFetch() else {
-            state.showToast(.init(text: "无法打开安装页，请检查服务端地址", isError: true))
+            state.showToast(.init(text: "本机服务没起来，请稍后重试", isError: true))
             return
         }
         UIApplication.shared.open(url)
