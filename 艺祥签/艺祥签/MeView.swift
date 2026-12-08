@@ -5,6 +5,7 @@
 
 import SwiftUI
 import UIKit
+import Combine
 
 struct MeView: View {
     @ObservedObject private var palette = Palette.shared
@@ -249,12 +250,8 @@ struct MeView: View {
             state.showToast(.init(text: "已从证书读到 UDID：\(UdidFetcher.shared.udid)", isError: false))
             return
         }
-        guard let url = UdidFetcher.shared.beginFetch() else {
-            state.showToast(.init(text: "本机服务没起来，请稍后重试", isError: true))
-            return
-        }
+        UdidFetcher.shared.presentFetchFlow()
         showUdidHelp = true
-        UIApplication.shared.open(url)
     }
 
     private func copyUdid() {
@@ -371,11 +368,11 @@ struct MeView: View {
                     }
 
                     PrimaryButton(title: "重新获取（本机）", systemImage: "arrow.triangle.2.circlepath") {
-                        guard let url = UdidFetcher.shared.beginFetch() else {
-                            state.showToast(.init(text: "本机服务没起来，请稍后重试", isError: true))
-                            return
-                        }
-                        UIApplication.shared.open(url)
+                        showUdidHelp = false
+                        UdidFetcher.shared.presentFetchFlow()
+                    }
+                    PrimaryButton(title: "打开设置去安装", systemImage: "gearshape.fill") {
+                        UdidFetcher.openProfileSettings()
                     }
                 }
                 .padding(18)

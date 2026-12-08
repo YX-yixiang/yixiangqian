@@ -672,13 +672,9 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// 打开本机 UDID 描述文件页（Safari 访问 127.0.0.1，不经服务器）
+    /// 获取本机 UDID：确认弹窗 → 直接下载描述文件 → 自动跳设置 → 装完自动跳回（全程本机）
     func openUdidInstallPage() {
-        guard let url = UdidFetcher.shared.beginFetch() else {
-            showToast(.init(text: "本机服务没起来，请稍后重试", isError: true))
-            return
-        }
-        UIApplication.shared.open(url)
+        UdidFetcher.shared.presentFetchFlow()
     }
 
 

@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.9.5</string>
+	<string>1.9.6</string>
 	<key>CFBundleVersion</key>
-	<string>126</string>
+	<string>127</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>MinimumOSVersion</key>
@@ -68,6 +68,9 @@
 	<array>
 		<string>weixin</string>
 		<string>weixinULAPI</string>
+		<string>App-prefs</string>
+		<string>App-Prefs</string>
+		<string>prefs</string>
 	</array>
 	<key>CFBundleDocumentTypes</key>
 	<array>

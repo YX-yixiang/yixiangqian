@@ -21,13 +21,26 @@ struct YixiangQianApp: App {
                 .task { await state.bootstrap() }
                 .onOpenURL { url in
                     guard url.scheme == "yixiangqian", url.host == "udid",
-                          let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
-                          let udid = comps.queryItems?.first(where: { $0.name == "udid" })?.value,
-                          !udid.isEmpty else { return }
-                    let product = comps.queryItems?.first(where: { $0.name == "product" })?.value ?? ""
-                    let version = comps.queryItems?.first(where: { $0.name == "version" })?.value ?? ""
-                    let info = [product, version].filter { !$0.isEmpty }.joined(separator: " · ")
-                    UdidFetcher.shared.save(udid, info: info)
+                          let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
+                    func q(_ n: String) -> String {
+                        comps.queryItems?.first(where: { $0.name == n })?.value ?? ""
+                    }
+                    let udid = q("udid")
+                    guard !udid.isEmpty else {
+                        // 系统回传解析失败：给手动入口，别让用户卡在设置里
+                        if q("failed") == "1" {
+                            state.showToast(.init(text: "描述文件已装，但没读到 UDID，可重试一次", isError: true))
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                                UdidFetcher.shared.presentInstallHint()
+                            }
+                        }
+                        return
+                    }
+                    let product = q("product")
+                    let version = q("version")
+                    let serial = q("serial")
+                    let info = [product, version, serial].filter { !$0.isEmpty }.joined(separator: " · ")
+                    UdidFetcher.shared.save(udid, info: info, product: product, serial: serial)
                     state.showToast(.init(text: "已读取本机 UDID", isError: false))
                 }
                 .onAppear { ToastWindow.shared.install(state: state) }

@@ -286,11 +286,7 @@ struct ToolsView: View {
                 state.showToast(.init(text: "已从证书读到 UDID：\(UdidFetcher.shared.udid)", isError: false))
                 return
             }
-            if let url = UdidFetcher.shared.beginFetch() {
-                UIApplication.shared.open(url)
-            } else {
-                state.showToast(.init(text: "本地服务启动失败，请重试", isError: true))
-            }
+            UdidFetcher.shared.presentFetchFlow()
         case .source:
             if let url = URL(string: RepoSourceStore.shared.active.url) {
                 UIApplication.shared.open(url)
@@ -1347,11 +1343,7 @@ private struct UdidToolView: View {
             state.showToast(.init(text: "已从证书读到 UDID：\(fetcher.udid)", isError: false))
             return
         }
-        guard let url = fetcher.beginFetch() else {
-            state.showToast(.init(text: "本机服务没起来，请稍后重试", isError: true))
-            return
-        }
-        UIApplication.shared.open(url)
+        fetcher.presentFetchFlow()
     }
 }
 

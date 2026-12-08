@@ -3530,6 +3530,7 @@ final class UdidFetcher: ObservableObject {
     private var port: UInt16 = 0
     private var config = Data()
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
+    private var bgRenew = 0
     private var token = ""
     private var installURL = ""
     private var profileURL = ""
@@ -3606,6 +3607,104 @@ final class UdidFetcher: ObservableObject {
     /// → 本机用 301 跳转把 App 拉起来。任何系统都不走服务器，和签名、安装一样留在本机完成。
     func beginFetch() -> URL? {
         return start()
+    }
+
+    /// 直接给 Safari 的描述文件地址：打开即弹「此网站正尝试下载一个配置描述文件」，
+    /// 不用再在落地页上多点一次（对齐芒果签：进页面就自动开始下载）。
+    func directProfileURL() -> URL? {
+        guard running, port > 0 else { return nil }
+        return URL(string: "http://127.0.0.1:\(port)/udid.mobileconfig")
+    }
+
+    /// 系统设置里的「已下载描述文件 / VPN与设备管理」。
+    /// 芒果签用的就是这两条私有 scheme，先试 App-prefs 再退 prefs，最后退设置首页。
+    static func openProfileSettings() {
+        let candidates = [
+            "App-prefs:root=General&path=ManagedConfigurationList",
+            "prefs:root=General&path=ManagedConfigurationList",
+            "App-Prefs:root=General&path=ManagedConfigurationList",
+            UIApplication.openSettingsURLString,
+        ]
+        tryOpenSettings(candidates, index: 0)
+    }
+
+    private static func tryOpenSettings(_ list: [String], index: Int) {
+        guard index < list.count, let u = URL(string: list[index]) else { return }
+        UIApplication.shared.open(u, options: [:]) { ok in
+            if !ok { tryOpenSettings(list, index: index + 1) }
+        }
+    }
+
+    /// 完整获取流程（对齐芒果签）：确认弹窗 → 直接下载描述文件 → 自动跳设置 → 装完 301 拉回 App。
+    /// 系统限制自动跳转时，用户还能在弹窗里手动点「打开设置」。
+    func presentFetchFlow() {
+        guard let top = InstallLogPresenter.topViewController() else { return }
+        let ask = UIAlertController(
+            title: "获取本机 UDID",
+            message: """
+            接下来：
+            ① 打开 Safari 并直接弹出「此网站正尝试下载一个配置描述文件」→ 点「允许」
+            ② 自动跳到「设置」→ 点已下载的描述文件 → 安装 → 输锁屏密码 → 再点安装
+            ③ 装完自动跳回艺祥签，UDID 直接填好
+
+            全程在本机完成，不经过服务器。描述文件只读 UDID，拿到后可随时删除。
+            """,
+            preferredStyle: .alert)
+        ask.addAction(UIAlertAction(title: "开始", style: .default) { [weak self] _ in
+            self?.runFetchFlow()
+        })
+        ask.addAction(UIAlertAction(title: "取消", style: .cancel))
+        top.present(ask, animated: true)
+    }
+
+    private func runFetchFlow() {
+        guard beginFetch() != nil else {
+            InstallLog.shared.add("获取 UDID：本机服务没起来")
+            Self.plainAlert("本机服务没起来", "请稍后重试，或先重启一次 App。")
+            return
+        }
+        InstallLog.shared.add("获取 UDID：本机服务已就绪 127.0.0.1:\(port)，开始下载描述文件")
+        // 直接打开描述文件地址，Safari 立刻弹下载提示，不用再点一次
+        if let direct = directProfileURL() {
+            UIApplication.shared.open(direct)
+        }
+        // Safari 到前台后 App 会进后台，keepAlive 已经在 start() 里申请过；
+        // 隔几秒把「设置」顶到前台，省掉用户手动切 App 这一步。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
+            guard self.udid.isEmpty else { return }
+            InstallLog.shared.add("获取 UDID：自动跳转到设置 → VPN与设备管理")
+            Self.openProfileSettings()
+        }
+        // 自动跳转被系统拦下时的兜底：回到 App 后给一个手动入口
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12.0) { [weak self] in
+            guard let self, self.udid.isEmpty,
+                  UIApplication.shared.applicationState == .active else { return }
+            self.presentInstallHint()
+        }
+    }
+
+    /// 「是否允许艺祥签打开设置」这一层询问，自动跳转失败时用它兜底
+    func presentInstallHint() {
+        guard let top = InstallLogPresenter.topViewController() else { return }
+        let a = UIAlertController(
+            title: "去设置里安装描述文件",
+            message: "描述文件已经下载好了。打开「设置 → 已下载描述文件 / 通用 → VPN与设备管理」，点安装并输入锁屏密码，装完会自动跳回艺祥签。",
+            preferredStyle: .alert)
+        a.addAction(UIAlertAction(title: "打开设置", style: .default) { _ in
+            Self.openProfileSettings()
+        })
+        a.addAction(UIAlertAction(title: "重新下载", style: .default) { [weak self] _ in
+            if let u = self?.directProfileURL() { UIApplication.shared.open(u) }
+        })
+        a.addAction(UIAlertAction(title: "稍后", style: .cancel))
+        top.present(a, animated: true)
+    }
+
+    static func plainAlert(_ title: String, _ message: String) {
+        guard let top = InstallLogPresenter.topViewController() else { return }
+        let a = UIAlertController(title: title, message: message, preferredStyle: .alert)
+        a.addAction(UIAlertAction(title: "知道了", style: .default))
+        top.present(a, animated: true)
     }
 
     /// UDID 形态：老设备 40 位十六进制，A12 及以后是 00008xxx-xxxxxxxxxxxxxxxx（25 位带一个连字符）
@@ -3709,11 +3808,21 @@ final class UdidFetcher: ObservableObject {
         return true
     }
 
-    /// 跳去 Safari 后 App 会进后台，申请一段后台时间让本地服务继续收 UDID
+    /// 跳去 Safari / 设置后 App 会进后台，申请后台时间让本地服务继续收 UDID。
+    /// 单次只有 ~30 秒，装描述文件经常不止；到期就续一段，最多续 12 次（约 6 分钟）。
     private func keepAlive() {
         endKeepAlive()
+        bgRenew = 0
+        armBackgroundTask()
+    }
+
+    private func armBackgroundTask() {
         bgTask = UIApplication.shared.beginBackgroundTask(withName: "yxq-udid") { [weak self] in
-            self?.endKeepAlive()
+            guard let self else { return }
+            self.endKeepAlive()
+            guard self.udid.isEmpty, self.running, self.bgRenew < 12 else { return }
+            self.bgRenew += 1
+            self.armBackgroundTask()
         }
     }
 
@@ -3769,70 +3878,108 @@ final class UdidFetcher: ObservableObject {
         return Data(xml.utf8)
     }
 
+    /// 系统回传的是 **二进制 PKCS#7（DER）**，不是纯文本。
+    /// 之前这里把整包按 UTF-8 解码，二进制必然解码失败 → 请求行都拿不到 → 连接被直接关掉，
+    /// 设置里就报「无效的描述文件」。现在全程按字节处理，并且按 Content-Length 收满再解析。
     private func handle(_ conn: NWConnection) {
         conn.start(queue: queue)
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 262144) { [weak self] data, _, _, _ in
-            guard let self, let data else { conn.cancel(); return }
-            let text = String(data: data, encoding: .utf8) ?? ""
-            let firstLine = text.split(separator: "\r\n").first.map(String.init) ?? ""
-            if firstLine.hasPrefix("GET /udid.mobileconfig") {
-                var body = Data()
-                body.append(Data("HTTP/1.1 200 OK\r\nContent-Type: application/x-apple-aspen-config\r\nContent-Length: \(self.config.count)\r\nConnection: close\r\n\r\n".utf8))
-                body.append(self.config)
-                conn.send(content: body, completion: .contentProcessed { _ in conn.cancel() })
+        receiveRequest(conn, buffer: Data())
+    }
+
+    private func receiveRequest(_ conn: NWConnection, buffer: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard let self else { conn.cancel(); return }
+            var buf = buffer
+            if let data, !data.isEmpty { buf.append(data) }
+
+            guard let sep = buf.range(of: Data("\r\n\r\n".utf8)) else {
+                if isComplete || error != nil || buf.count > 262144 { conn.cancel(); return }
+                self.receiveRequest(conn, buffer: buf)
                 return
             }
-            if firstLine.hasPrefix("GET ") {
-                let html = Self.landingHTML(installed: false, profileURL: self.profileURL)
-                self.sendHTML(conn, html: html)
+
+            let headText = String(decoding: buf.subdata(in: buf.startIndex..<sep.lowerBound), as: UTF8.self)
+            let lines = headText.components(separatedBy: "\r\n")
+            let firstLine = lines.first ?? ""
+            var need = 0
+            for l in lines.dropFirst() where l.lowercased().hasPrefix("content-length:") {
+                need = Int(l.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) ?? 0
+            }
+            let have = buf.distance(from: sep.upperBound, to: buf.endIndex)
+            if have < need, !isComplete, error == nil, buf.count < 8_000_000 {
+                self.receiveRequest(conn, buffer: buf)
                 return
             }
-            if firstLine.hasPrefix("POST /udid") {
-                // 取出 plist body 解析 UDID
-                var shown = ""
-                var appURL = "yixiangqian://"
-                if let range = text.range(of: "<?xml") {
-                    let sub = String(text[range.lowerBound...])
-                    if let dict = try? PropertyListSerialization.propertyList(from: Data(sub.utf8), options: [], format: nil) as? [String: Any] {
-                        let id = dict["UDID"] as? String ?? ""
-                        let product = dict["PRODUCT"] as? String ?? ""
-                        let version = dict["VERSION"] as? String ?? ""
-                        let serial = dict["SERIAL"] as? String ?? ""
-                        let info = [product, version, serial].filter { !$0.isEmpty }.joined(separator: " · ")
-                        if !id.isEmpty {
-                            shown = id
-                            DispatchQueue.main.async {
-                                self.save(id, info: info, product: product, serial: serial)
-                                UIPasteboard.general.string = id
-                                self.endKeepAlive()
-                            }
-                            var comps = URLComponents()
-                            comps.scheme = "yixiangqian"
-                            comps.host = "udid"
-                            comps.queryItems = [
-                                URLQueryItem(name: "udid", value: id),
-                                URLQueryItem(name: "product", value: product),
-                                URLQueryItem(name: "version", value: version),
-                            ]
-                            appURL = comps.string ?? "yixiangqian://udid?udid=\(id)"
-                        }
-                    }
-                }
-                // 关键：Profile Service 的回传必须用 301 跳转应答，Location 指向 App 的 URL Scheme。
-                // 之前这里回的是 200 + HTML，系统拿不到跳转就判定「无效的描述文件」，
-                // 装是装上了、UDID 也收到了，但设置里报错而且不会自动跳回 App。
-                // 回 301 之后：设置显示安装成功，并直接按 Location 把艺祥签拉起来。
-                if !shown.isEmpty {
-                    let head = "HTTP/1.1 301 Moved Permanently\r\nLocation: \(appURL)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    conn.send(content: Data(head.utf8), completion: .contentProcessed { _ in conn.cancel() })
-                    return
-                }
-                let html = Self.landingHTML(installed: true, profileURL: self.profileURL, udid: shown, appURL: appURL)
-                self.sendHTML(conn, html: html)
-                return
-            }
-            conn.cancel()
+            let body = buf.subdata(in: sep.upperBound..<buf.endIndex)
+            self.route(conn, firstLine: firstLine, head: headText, body: body)
         }
+    }
+
+    private func route(_ conn: NWConnection, firstLine: String, head: String, body: Data) {
+        if firstLine.hasPrefix("GET /udid.mobileconfig") || firstLine.hasPrefix("GET /getudid.mobileconfig") {
+            let h = "HTTP/1.1 200 OK\r\n"
+                + "Content-Type: application/x-apple-aspen-config\r\n"
+                + "Content-Disposition: attachment; filename=\"yxq-udid.mobileconfig\"\r\n"
+                + "Cache-Control: no-store\r\n"
+                + "Content-Length: \(config.count)\r\nConnection: close\r\n\r\n"
+            var out = Data(h.utf8)
+            out.append(config)
+            conn.send(content: out, completion: .contentProcessed { _ in conn.cancel() })
+            return
+        }
+        if firstLine.hasPrefix("POST") {
+            handleUdidPost(conn, head: head, body: body)
+            return
+        }
+        if firstLine.hasPrefix("GET ") {
+            sendHTML(conn, html: Self.landingHTML(installed: false, profileURL: profileURL))
+            return
+        }
+        conn.cancel()
+    }
+
+    /// 解析回传并 301 拉回 App。plist 是明文 XML，直接夹在 DER 里，按字节找得到。
+    private func handleUdidPost(_ conn: NWConnection, head: String, body: Data) {
+        var id = "", product = "", version = "", serial = ""
+        if let s = body.range(of: Data("<?xml".utf8)),
+           let e = body.range(of: Data("</plist>".utf8)),
+           s.lowerBound < e.upperBound {
+            let plist = body.subdata(in: s.lowerBound..<e.upperBound)
+            if let dict = try? PropertyListSerialization.propertyList(from: plist, options: [], format: nil) as? [String: Any] {
+                id = (dict["UDID"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                product = dict["PRODUCT"] as? String ?? ""
+                version = dict["VERSION"] as? String ?? ""
+                serial = dict["SERIAL"] as? String ?? ""
+            }
+        }
+        InstallLog.shared.add("获取 UDID：收到系统回传 \(body.count) 字节，解析\(id.isEmpty ? "失败" : "成功")")
+
+        var appURL = "yixiangqian://udid"
+        if !id.isEmpty {
+            let info = [product, version, serial].filter { !$0.isEmpty }.joined(separator: " · ")
+            DispatchQueue.main.async {
+                self.save(id, info: info, product: product, serial: serial)
+                UIPasteboard.general.string = id
+                self.endKeepAlive()
+            }
+            var comps = URLComponents()
+            comps.scheme = "yixiangqian"
+            comps.host = "udid"
+            comps.queryItems = [
+                URLQueryItem(name: "udid", value: id),
+                URLQueryItem(name: "product", value: product),
+                URLQueryItem(name: "version", value: version),
+                URLQueryItem(name: "serial", value: serial),
+            ]
+            appURL = comps.string ?? "yixiangqian://udid?udid=\(id)"
+        } else {
+            appURL = "yixiangqian://udid?failed=1"
+        }
+        // Profile Service 必须以 301 应答，Location 指向 App 的 URL Scheme：
+        // 设置里显示安装成功，并按 Location 直接把艺祥签拉起来。
+        // 解析失败也要回 301，否则设置一律判「无效的描述文件」。
+        let resp = "HTTP/1.1 301 Moved Permanently\r\nLocation: \(appURL)\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        conn.send(content: Data(resp.utf8), completion: .contentProcessed { _ in conn.cancel() })
     }
 
     private func sendHTML(_ conn: NWConnection, html: String) {
@@ -3847,7 +3994,15 @@ final class UdidFetcher: ObservableObject {
         let title = installed ? "已获取 UDID，正在返回艺祥签" : "获取本机 UDID"
         let tip = installed
             ? "描述文件已装好，UDID 已交回 App。如果没自动跳回去，点下面绿色按钮。"
-            : "① 点「下载描述文件」，Safari 会提示「此网站正尝试下载一个描述文件」→ 点「允许」<br>② 去「设置 → 通用 → VPN与设备管理」点安装（要输一次锁屏密码）<br>③ 装完会自动跳回艺祥签，不用手动切"
+            : "本页会自动开始下载描述文件。系统弹出「此网站正尝试下载一个配置描述文件」时点<b>允许</b>，<br>然后点左上角 ✕ 关掉本页，去「设置 → 已下载描述文件 / 通用 → VPN与设备管理」点安装（要输一次锁屏密码），<br>装完会自动跳回艺祥签。"
+        let autoDownload = installed ? "" : """
+        <script>
+        (function () {
+          var p = \(jsString(profileURL));
+          setTimeout(function () { try { window.location.href = p; } catch (e) {} }, 350);
+        })();
+        </script>
+        """
         let udidBox = udid.isEmpty ? "" : "<div class=\"mono\">\(udid)</div>"
         let autoJs = (installed && !udid.isEmpty) ? """
         <script>
@@ -3888,10 +4043,10 @@ final class UdidFetcher: ObservableObject {
         <h1>\(title)</h1>
         <p>\(tip)</p>
         \(udidBox)
-        <a class="btn" href="\(profileURL)">下载描述文件</a>
+        <a class="btn" href="\(profileURL)">重新下载描述文件</a>
         <a class="btn ghost" href="\(appURL)">回到艺祥签</a>
         <div class="foot">描述文件只用来读取本机 UDID，安装完可在「设置 → 通用 → VPN与设备管理」里随时删除。</div>
-        </div>\(autoJs)</body></html>
+        </div>\(autoDownload)\(autoJs)</body></html>
         """
     }
 
