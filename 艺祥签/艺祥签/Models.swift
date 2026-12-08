@@ -84,6 +84,59 @@ struct MailCodeResult: Decodable {
     }
 }
 
+/// POST /cert/inspect —— 直接问 Apple OCSP 的单本证书体检结果，不经过证书站
+struct CertInspectResult: Decodable {
+    struct Profile: Decodable {
+        let name: String?
+        let uuid: String?
+        let teamId: String?
+        let appId: String?
+        let expireAt: String?
+        let daysLeft: Int?
+        let deviceCount: Int?
+        let allDevices: Bool?
+        let deviceOk: Bool?
+        enum CodingKeys: String, CodingKey {
+            case name, uuid
+            case teamId = "team_id"
+            case appId = "app_id"
+            case expireAt = "expire_at"
+            case daysLeft = "days_left"
+            case deviceCount = "device_count"
+            case allDevices = "all_devices"
+            case deviceOk = "device_ok"
+        }
+    }
+
+    let state: String
+    let label: String
+    let detail: String?
+    let revoked: Bool?
+    let expired: Bool?
+    let tooOld: Bool?
+    let ocspStatus: String?
+    let subject: String?
+    let issuedAt: String?
+    let expireAt: String?
+    let ageDays: Int?
+    let daysLeft: Int?
+    let checkedAt: String?
+    let profile: Profile?
+
+    enum CodingKeys: String, CodingKey {
+        case state, label, detail, revoked, expired, subject, profile
+        case tooOld = "too_old"
+        case ocspStatus = "ocsp_status"
+        case issuedAt = "issued_at"
+        case expireAt = "expire_at"
+        case ageDays = "age_days"
+        case daysLeft = "days_left"
+        case checkedAt = "checked_at"
+    }
+
+    var isBad: Bool { ["revoked", "expired", "no_device", "too_old"].contains(state) }
+}
+
 // MARK: - 云端证书「刷新拉取」
 
 struct PulledCertList: Decodable {
@@ -307,6 +360,19 @@ struct PluginLibraryItem: Decodable, Identifiable, Equatable {
 struct PluginLibraryPayload: Decodable {
     let categories: [String]?
     let items: [PluginLibraryItem]?
+    /// 插件库与软件源共用同一套 UDID 解锁
+    let needUnlock: Bool?
+    let unlocked: Bool?
+    let udid: String?
+    let unlockUrl: String?
+
+    enum CodingKeys: String, CodingKey {
+        case categories, items, unlocked, udid
+        case needUnlock = "need_unlock"
+        case unlockUrl = "unlock_url"
+    }
+
+    var locked: Bool { (needUnlock ?? false) && !(unlocked ?? true) }
 }
 
 struct UnlockCodeResult: Decodable {

@@ -717,6 +717,14 @@ struct PluginLibraryView: View {
     @State private var loading = false
     @State private var errorText: String?
     @State private var didLoad = false
+    /// 插件库与软件源共用一套 UDID 解锁：源没解锁，这里也下不了
+    @State private var needUnlock = false
+    @State private var unlocked = true
+    @State private var unlockURL = ""
+    @State private var unlockCode = ""
+    @State private var unlocking = false
+
+    private var locked: Bool { needUnlock && !unlocked }
 
     private let categories = ["微信插件", "其他插件"]
 
@@ -731,7 +739,7 @@ struct PluginLibraryView: View {
                     Text("插件库")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundColor(Brand.textPrimary)
-                    Text("插件由后台「插件库」同步，点「下载」直接存进 App，装好的会出现在「文件 → 插件」里。")
+                    Text("插件由后台「插件库」同步，点「下载」直接存进 App，装好的会出现在「文件 → 插件」里。插件库与软件源共用同一套 UDID 解锁。")
                         .font(.system(size: 11.5))
                         .foregroundColor(Brand.textMuted)
                         .lineSpacing(2)
@@ -778,6 +786,8 @@ struct PluginLibraryView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .center)
                 .padding(.vertical, 28)
+            } else if locked {
+                pluginLockedBlock
             } else if let errorText {
                 VStack(spacing: 10) {
                     Text(errorText)
@@ -804,6 +814,94 @@ struct PluginLibraryView: View {
             guard !didLoad else { return }
             didLoad = true
             await load()
+        }
+    }
+
+    // MARK: - 与软件源同步的解锁
+
+    private var pluginLockedBlock: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "lock.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(Brand.orange)
+                Text("本机 UDID 未解锁，插件库与软件源同步锁定")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(Brand.textPrimary)
+            }
+            Text("插件库和「艺祥签源」共用同一套解锁：在软件源里输入解锁码把本机 UDID 登记后，这里会自动放开；也可以直接在下面输入同一个码。")
+                .font(.system(size: 11.5))
+                .foregroundColor(Brand.textMuted)
+                .lineSpacing(3)
+
+            HStack(spacing: 10) {
+                TextField("输入解锁码", text: $unlockCode)
+                    .textInputAutocapitalization(.characters)
+                    .autocorrectionDisabled()
+                    .font(.system(size: 13, design: .monospaced))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Brand.background2)
+                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(Brand.stroke, lineWidth: 1))
+                    )
+                PrimaryButton(title: unlocking ? "解锁中…" : "解锁",
+                              systemImage: "key.fill",
+                              enabled: !unlocking && !unlockCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                              loading: unlocking) {
+                    redeemPluginUnlock()
+                }
+                .frame(width: 108)
+            }
+
+            if let u = URL(string: unlockURL), !unlockURL.isEmpty {
+                Button {
+                    UIApplication.shared.open(u)
+                } label: {
+                    Text("去网页解锁")
+                        .font(.system(size: 12))
+                        .foregroundColor(Brand.cyan)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Brand.card)
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(Brand.stroke, lineWidth: 1))
+        )
+    }
+
+    private func redeemPluginUnlock() {
+        let code = unlockCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        let udid = state.currentUdid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !code.isEmpty else {
+            state.showToast(.init(text: "请输入解锁码", isError: true)); return
+        }
+        guard !udid.isEmpty else {
+            state.showToast(.init(text: "还没有本机 UDID，请先到「我的」获取", isError: true)); return
+        }
+        unlocking = true
+        Task {
+            struct R: Decodable { let ok: Bool?; let message: String? }
+            do {
+                let r: R = try await APIClient.shared.post("/api/v1/appstore/unlock",
+                                                           body: ["code": code, "udid": udid])
+                if r.ok == true {
+                    state.showToast(.init(text: r.message ?? "解锁成功", isError: false))
+                    unlockCode = ""
+                    await load()
+                } else {
+                    state.showToast(.init(text: r.message ?? "解锁码无效", isError: true))
+                }
+            } catch {
+                state.showToast(.init(text: error.localizedDescription, isError: true))
+            }
+            unlocking = false
         }
     }
 
@@ -907,8 +1005,14 @@ struct PluginLibraryView: View {
         loading = true
         errorText = nil
         do {
-            let payload: PluginLibraryPayload = try await APIClient.shared.get("/api/v1/plugins")
+            var q: [String: String] = [:]
+            let ud = state.currentUdid.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !ud.isEmpty { q["udid"] = ud }
+            let payload: PluginLibraryPayload = try await APIClient.shared.get("/api/v1/plugins", query: q.isEmpty ? nil : q)
             items = payload.items ?? []
+            needUnlock = payload.needUnlock ?? false
+            unlocked = payload.unlocked ?? true
+            unlockURL = payload.unlockUrl ?? ""
         } catch {
             errorText = "同步失败：\(error.localizedDescription)"
         }
@@ -1164,13 +1268,16 @@ private struct UdidToolView: View {
     }
 
     private func localResult(for value: String) -> UdidQueryResult {
+        // DeviceInfo.serialNumber 内部已经做了三级回落：
+        // MobileGestalt → IOKit → 描述文件回传的 SERIAL（系统主动上报，iOS 17+ 也拿得到）
         let serial = DeviceInfo.serialNumber
         let serialReadable = serial != "—" && !serial.isEmpty
+        let fromProfile = !UdidFetcher.shared.serial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let basic = [
             UdidInfoLine("display", "平台", "ios"),
             UdidInfoLine("iphone", "类型", DeviceInfo.deviceType.lowercased()),
             UdidInfoLine("laptopcomputer", "型号", DeviceInfo.modelName),
-            UdidInfoLine("number", "序列号", serialReadable ? serial : "系统未开放", mono: serialReadable),
+            UdidInfoLine("number", "序列号", serialReadable ? serial : "未获取 · 点获取 UDID", mono: serialReadable),
             UdidInfoLine("cpu", "机型标识", DeviceInfo.hardware, mono: true),
             UdidInfoLine("gear", "系统版本", DeviceInfo.system)
         ]
@@ -1199,8 +1306,10 @@ private struct UdidToolView: View {
             udid: value,
             sections: [("基本信息", basic), ("硬件与网络", hardware), ("设备标识", identity)],
             note: serialReadable
-                ? "以上为本机实时读取；序列号、Wi-Fi/蓝牙地址来自系统设备信息接口，换机或刷机会变化。序列号已自动同步到云端，其他设备查这个 UDID 也能看到。"
-                : "序列号一栏显示「系统未开放」是 iOS 17 及以上系统的限制：系统不再向 App 提供序列号，iOS 15/16 可以读到。本机 UDID、机型、ECID、芯片与硬件参数不受影响。"
+                ? (fromProfile
+                    ? "序列号来自安装描述文件时系统主动上报的设备信息（和 UDID 同一次回传），iOS 17 及以上同样能拿到。已自动同步到云端，其他设备查这个 UDID 也能看到。"
+                    : "以上为本机实时读取；序列号、Wi-Fi/蓝牙地址来自系统设备信息接口，换机或刷机会变化。序列号已自动同步到云端，其他设备查这个 UDID 也能看到。")
+                : "还没拿到序列号：点一次「获取 UDID」，装完描述文件后系统会把 UDID 和序列号一起回传，iOS 17 及以上同样有效。本机 UDID、机型、ECID、芯片与硬件参数不受影响。"
         )
     }
 
@@ -1542,6 +1651,8 @@ final class PluginDownloader: NSObject, ObservableObject, URLSessionDownloadDele
             return
         }
         comps.queryItems = [URLQueryItem(name: "id", value: "\(item.id)")]
+        let ud = UdidFetcher.shared.udid.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !ud.isEmpty { comps.queryItems?.append(URLQueryItem(name: "udid", value: ud)) }
         guard let url = comps.url else {
             failures[item.id] = "服务端地址不合法"
             return

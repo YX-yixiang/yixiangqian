@@ -31,13 +31,19 @@ function mail_ready(): bool
     return $c['enabled'] && $c['host'] !== '' && $c['user'] !== '' && $c['pass'] !== '';
 }
 
-/** 极简 SMTP 客户端，够用且不依赖 PHPMailer */
+/** 极简 SMTP 客户端，够用且不依赖 PHPMailer。支持 QQ / 163 / 126 / Gmail / 企业邮箱 */
 function mail_send(string $to, string $subject, string $bodyText): array
 {
     $c = mail_config();
     if (!mail_ready()) return ['ok' => false, 'msg' => '邮件服务未开启或未配置（后台 → 基础设置 → 邮箱验证码）'];
 
+    // 163 / 126 / yeah 强制要求 From 与认证账号完全一致，否则 553 Mail from must equal authorized user
+    $host = strtolower($c['host']);
+    $strictFrom = (bool) preg_match('/(163|126|yeah|188)\.com$/', $host);
     $from = $c['from'] !== '' ? $c['from'] : $c['user'];
+    if ($strictFrom && strtolower($from) !== strtolower($c['user'])) {
+        $from = $c['user'];
+    }
     $remote = ($c['secure'] === 'ssl' ? 'ssl://' : 'tcp://') . $c['host'] . ':' . $c['port'];
     $errno = 0; $errstr = '';
     $fp = @stream_socket_client($remote, $errno, $errstr, 15, STREAM_CLIENT_CONNECT,
@@ -83,7 +89,7 @@ function mail_send(string $to, string $subject, string $bodyText): array
     [$ok, , $raw] = $cmd(base64_encode($c['user']), [334]);
     if (!$ok) { fclose($fp); return ['ok' => false, 'msg' => "用户名被拒：{$raw}"]; }
     [$ok, , $raw] = $cmd(base64_encode($c['pass']), [235]);
-    if (!$ok) { fclose($fp); return ['ok' => false, 'msg' => "认证失败（QQ 邮箱要填 SMTP 授权码，不是 QQ 密码）：{$raw}"]; }
+    if (!$ok) { fclose($fp); return ['ok' => false, 'msg' => '认证失败：' . mail_explain($raw)]; }
 
     [$ok, , $raw] = $cmd('MAIL FROM:<' . $from . '>', [250]);
     if (!$ok) { fclose($fp); return ['ok' => false, 'msg' => "发件人被拒：{$raw}"]; }
@@ -92,14 +98,18 @@ function mail_send(string $to, string $subject, string $bodyText): array
     [$ok, , $raw] = $cmd('DATA', [354]);
     if (!$ok) { fclose($fp); return ['ok' => false, 'msg' => "DATA 被拒：{$raw}"]; }
 
+    $domain = preg_replace('/^.*@/', '', $from) ?: 'localhost';
     $headers = [
         'From: ' . mail_encode_name($c['name']) . ' <' . $from . '>',
         'To: <' . $to . '>',
         'Subject: ' . mail_encode_name($subject),
+        // 163 对缺少 Message-ID / Date 的信直接判垃圾（554 DT:SPM），这两个头必须带
+        'Message-ID: <' . bin2hex(random_bytes(12)) . '@' . $domain . '>',
+        'Date: ' . date('r'),
         'MIME-Version: 1.0',
         'Content-Type: text/plain; charset=UTF-8',
         'Content-Transfer-Encoding: base64',
-        'Date: ' . date('r'),
+        'X-Mailer: YXQ-Mailer',
     ];
     $data = implode("\r\n", $headers) . "\r\n\r\n" . chunk_split(base64_encode($bodyText), 76, "\r\n");
     $data = preg_replace('/^\./m', '..', $data);
@@ -107,7 +117,26 @@ function mail_send(string $to, string $subject, string $bodyText): array
     $cmd('QUIT', [221]);
     fclose($fp);
 
-    return $ok ? ['ok' => true, 'msg' => '已发送'] : ['ok' => false, 'msg' => "投递失败：{$raw}"];
+    return $ok ? ['ok' => true, 'msg' => '已发送'] : ['ok' => false, 'msg' => '投递失败：' . mail_explain($raw)];
+}
+
+/** 把 SMTP 的原始报错翻译成能照着改的提示 */
+function mail_explain(string $raw): string
+{
+    $r = trim($raw);
+    if (stripos($r, 'DT:SPM') !== false) {
+        return $r . '（163 判定为垃圾邮件：换个发信邮箱、降低发送频率，或先在网页版给收件人发一封正常邮件）';
+    }
+    if (stripos($r, 'must equal authorized user') !== false || stripos($r, '553') === 0) {
+        return $r . '（发件人地址必须和 SMTP 账号完全一致）';
+    }
+    if (stripos($r, '535') === 0 || stripos($r, 'authentication fail') !== false) {
+        return $r . '（授权码不对：163 在「设置 → POP3/SMTP/IMAP」开启服务后生成授权码，不是邮箱登录密码）';
+    }
+    if (stripos($r, '550') === 0 && stripos($r, 'User not found') !== false) {
+        return $r . '（收件地址不存在）';
+    }
+    return $r;
 }
 
 function mail_encode_name(string $s): string

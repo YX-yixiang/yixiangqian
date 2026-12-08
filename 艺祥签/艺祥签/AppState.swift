@@ -597,6 +597,20 @@ final class AppState: ObservableObject {
         return res.user
     }
 
+    /// 单本证书体检：把本地描述文件原文交给服务端，由服务端直接问 Apple 官方 OCSP。
+    /// 不查任何证书站，也不涉及签名 / 安装 / 取 UDID —— 那三件事仍然全在本机。
+    func inspectCert(_ cert: LocalCert, force: Bool = true) async throws -> CertInspectResult {
+        let path = cert.provResolved
+        guard !path.isEmpty, let data = FileManager.default.contents(atPath: path) else {
+            throw NSError(domain: "yxq", code: 1, userInfo: [NSLocalizedDescriptionKey: "这张证书没有描述文件，无法检测"])
+        }
+        return try await api.post("/api/v1/cert/inspect", body: [
+            "provision": data.base64EncodedString(),
+            "udid": UdidFetcher.shared.udid,
+            "force": force ? 1 : 0,
+        ])
+    }
+
     /// 发邮箱验证码。scene: register / rebind
     func sendEmailCode(_ email: String, scene: String) async throws -> String {
         let _: MailCodeResult = try await api.post("/api/v1/mail/send-code", body: [
@@ -1557,6 +1571,18 @@ final class PluginStore: ObservableObject {
         }
         let dest = dir.appendingPathComponent(fileName)
         try FileManager.default.copyItem(at: fileURL, to: dest)
+        // 导入即校验：空文件 / 网页 / 接口返回直接退回，别等到签名时才报「不是有效的 Mach-O」。
+        // zip / deb 允许留下，签名时会自动解包取里面的 dylib。
+        switch PluginMaterialize.kind(of: dest) {
+        case .empty:
+            try? FileManager.default.removeItem(at: dest)
+            throw NSError(domain: "yxq", code: 4, userInfo: [NSLocalizedDescriptionKey: "这个文件是空的，导入失败"])
+        case .unknown(let why):
+            try? FileManager.default.removeItem(at: dest)
+            throw NSError(domain: "yxq", code: 5, userInfo: [NSLocalizedDescriptionKey: "导入失败：\(why)"])
+        default:
+            break
+        }
         // size 属性是 NSNumber，直接 as? Int 在部分系统上桥接不到，会记成 0
         let size = ((try? FileManager.default.attributesOfItem(atPath: dest.path))?[.size] as? NSNumber)?.intValue ?? 0
         let item = PluginFile(id: UUID().uuidString, name: fileName,

@@ -1961,14 +1961,29 @@ final class LocalSigner {
             destFolder = app
         }
 
+        // 先按文件真实内容落地：zip / deb / gzip 自动解开取里面的 dylib，
+        // 不再把压缩包当 dylib 硬注入（这是「不是有效的 Mach-O」的主因）。
+        var files: [String] = []
+        for path in options.injectFiles {
+            do {
+                let real = try PluginMaterialize.resolve(URL(fileURLWithPath: path))
+                for r in real where !files.contains(r.path) { files.append(r.path) }
+            } catch {
+                throw LocalSignError.signFailed(error.localizedDescription)
+            }
+        }
+        if files.isEmpty && !options.injectFiles.isEmpty {
+            throw LocalSignError.signFailed("选的插件里没有可注入的 dylib / framework")
+        }
+
         // 注入前预检：架构不符 / 重复注入 / 不是 Mach-O 的直接拦下
-        let issues = InjectPrecheck.run(exe: exe, plugins: options.injectFiles, destIsFrameworks: options.injectDir == .frameworks)
+        let issues = InjectPrecheck.run(exe: exe, plugins: files, destIsFrameworks: options.injectDir == .frameworks)
         let fatal = issues.filter { $0.fatal }
         if !fatal.isEmpty {
             throw LocalSignError.signFailed("注入预检未通过：" + fatal.map { $0.text }.joined(separator: "；"))
         }
 
-        for path in options.injectFiles {
+        for path in files {
             let src = URL(fileURLWithPath: path)
             let name = src.lastPathComponent
             if name.lowercased().hasSuffix(".framework") {
@@ -4204,6 +4219,82 @@ struct ImportCertSheet: View {
 
 
 // MARK: - 插件解包（zip / deb）与注入预检
+
+/// 注入前按「文件真实内容」落地：不看扩展名，看魔数。
+/// 芒果签的做法也是先解包再注入，压缩包不会被当成 dylib 硬塞进去。
+enum PluginMaterialize {
+    enum Kind: Equatable { case macho, framework, zip, deb, gzip, empty, unknown(String) }
+
+    static func kind(of url: URL) -> Kind {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { return .unknown("文件不存在") }
+        if isDir.boolValue {
+            return url.pathExtension.lowercased() == "framework" ? .framework : .unknown("这是个文件夹，不是插件")
+        }
+        guard let h = try? FileHandle(forReadingFrom: url) else { return .unknown("文件读不出来") }
+        defer { try? h.close() }
+        let head = (try? h.read(upToCount: 8)) ?? Data()
+        if head.isEmpty { return .empty }
+        let b = [UInt8](head)
+        if b.count >= 4 {
+            let le = UInt32(b[0]) | (UInt32(b[1]) << 8) | (UInt32(b[2]) << 16) | (UInt32(b[3]) << 24)
+            let be = (UInt32(b[0]) << 24) | (UInt32(b[1]) << 16) | (UInt32(b[2]) << 8) | UInt32(b[3])
+            if le == 0xfeedface || le == 0xfeedfacf || be == 0xfeedface || be == 0xfeedfacf
+                || be == 0xcafebabe || be == 0xcafebabf { return .macho }
+            if b[0] == 0x50 && b[1] == 0x4B && (b[2] == 3 || b[2] == 5 || b[2] == 7) { return .zip }
+            if b[0] == 0x1f && b[1] == 0x8b { return .gzip }
+        }
+        if head.starts(with: Data("!<arch>\n".utf8)) { return .deb }
+        // 外链下载失败时经常存下来一张网页 / 一段 JSON，别让用户以为是插件坏了
+        let text = String(decoding: head, as: UTF8.self).lowercased()
+        if text.hasPrefix("<!do") || text.hasPrefix("<htm") || text.hasPrefix("<?xm") {
+            return .unknown("下下来的是一张网页，不是插件（外链失效或需要登录），请重新下载或换本地文件导入")
+        }
+        if text.hasPrefix("{") || text.hasPrefix("[") {
+            return .unknown("下下来的是一段接口返回，不是插件（外链失效或需要登录），请重新下载")
+        }
+        // 有些站点把 deb 改了扩展名，或者外层是 ar 但内容被截断
+        let ext = url.pathExtension.lowercased()
+        if ext == "deb" { return .deb }
+        if ext == "zip" { return .zip }
+        let magic = b.prefix(4).map { String(format: "%02X", $0) }.joined(separator: " ")
+        return .unknown("既不是 Mach-O，也不是 zip / deb 压缩包（文件头 \(magic)）")
+    }
+
+    /// 返回真正可以注入的文件列表
+    static func resolve(_ url: URL) throws -> [URL] {
+        let k = kind(of: url)
+        switch k {
+        case .macho, .framework:
+            return [url]
+        case .zip, .deb:
+            let work = FileManager.default.temporaryDirectory
+                .appendingPathComponent("yxq-inject", isDirectory: true)
+            try? FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+            // 按扩展名分流：内容认出是 deb 但后缀是别的，先改名再解
+            var src = url
+            let wantExt = (k == .deb) ? "deb" : "zip"
+            if url.pathExtension.lowercased() != wantExt {
+                let renamed = work.appendingPathComponent(UUID().uuidString + "." + wantExt)
+                try? FileManager.default.removeItem(at: renamed)
+                try? FileManager.default.copyItem(at: url, to: renamed)
+                if FileManager.default.fileExists(atPath: renamed.path) { src = renamed }
+            }
+            let found = try PluginUnpack.unpack(src, into: work)
+            guard !found.isEmpty else {
+                throw LocalSignError.signFailed("\(url.lastPathComponent) 解开后没有 dylib / framework")
+            }
+            InstallLog.shared.add("已解包 \(url.lastPathComponent) → \(found.map { $0.lastPathComponent }.joined(separator: "、"))")
+            return found
+        case .gzip:
+            throw LocalSignError.signFailed("\(url.lastPathComponent) 是 gzip 压缩文件，请先解压成 .dylib 或 .deb 再注入")
+        case .empty:
+            throw LocalSignError.signFailed("\(url.lastPathComponent) 是空文件（下载可能没完成），请重新下载")
+        case .unknown(let why):
+            throw LocalSignError.signFailed("\(url.lastPathComponent) 不能注入：\(why)")
+        }
+    }
+}
 
 /// 把 .zip / .deb 解开，挑出可以注入的 .dylib 和 .framework
 enum PluginUnpack {

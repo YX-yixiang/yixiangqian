@@ -15,6 +15,9 @@ struct CertView: View {
     @State private var showImport = false
     @State private var deleting: LocalCert?
     @State private var pulling = false
+    @State private var checking: Set<String> = []
+    @State private var checkResults: [String: CertInspectResult] = [:]
+    @State private var checkErrors: [String: String] = [:]
 
     var body: some View {
         AppNavigation {
@@ -186,6 +189,8 @@ struct CertView: View {
                 InfoRow(label: "设备白名单", value: c.deviceCount == 0 ? "不限设备（企业证书）" : "\(c.deviceCount) 台")
             }
 
+            certCheckBlock(c)
+
             if c.deviceCount > 0 {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "info.circle").foregroundColor(Brand.orange)
@@ -205,6 +210,95 @@ struct CertView: View {
             Button("取消", role: .cancel) { deleting = nil }
         } message: {
             Text("p12 与描述文件会一起从本机删掉。")
+        }
+    }
+
+    // MARK: 证书检测（直接问 Apple，不经证书站）
+
+    @ViewBuilder
+    private func certCheckBlock(_ c: LocalCert) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Button {
+                    runCheck(c)
+                } label: {
+                    HStack(spacing: 6) {
+                        if checking.contains(c.id) {
+                            ProgressView().scaleEffect(0.7).tint(.white)
+                        } else {
+                            Image(systemName: "stethoscope")
+                        }
+                        Text(checking.contains(c.id) ? "检测中…" : "证书检测")
+                            .font(.system(size: 12.5, weight: .semibold))
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 14)
+                    .frame(height: 34)
+                    .background(Capsule().fill(Brand.gradient))
+                }
+                .buttonStyle(.plain)
+                .disabled(checking.contains(c.id) || !c.hasProfile)
+
+                if let r = checkResults[c.id] {
+                    TagView(text: r.label, color: r.isBad ? Brand.red : Brand.green)
+                } else if !c.hasProfile {
+                    Text("缺描述文件，无法检测")
+                        .font(.system(size: 11))
+                        .foregroundColor(Brand.textMuted)
+                }
+                Spacer(minLength: 0)
+            }
+
+            if let err = checkErrors[c.id] {
+                Text(err).font(.system(size: 11)).foregroundColor(Brand.red).lineSpacing(2)
+            }
+
+            if let r = checkResults[c.id] {
+                VStack(spacing: 7) {
+                    InfoRow(label: "Apple 官方状态", value: ocspText(r.ocspStatus))
+                    if let s = r.subject, !s.isEmpty { InfoRow(label: "证书主体", value: s) }
+                    InfoRow(label: "签发时间", value: r.issuedAt?.isEmpty == false ? r.issuedAt! : "—")
+                    InfoRow(label: "已签发天数", value: r.ageDays.map { "\($0) 天" } ?? "—")
+                    InfoRow(label: "剩余天数", value: r.daysLeft.map { $0 < 0 ? "已过期 \(-$0) 天" : "\($0) 天" } ?? "—")
+                    if let p = r.profile {
+                        InfoRow(label: "描述文件到期", value: p.expireAt?.isEmpty == false ? p.expireAt! : "—")
+                        InfoRow(label: "本机是否可装", value: p.allDevices == true ? "不限设备" : (p.deviceOk == true ? "在名单内" : (p.deviceOk == false ? "不在名单" : "未取到 UDID")))
+                    }
+                    InfoRow(label: "检测时间", value: r.checkedAt ?? "—")
+                }
+                if let d = r.detail, !d.isEmpty {
+                    Text(d).font(.system(size: 11)).foregroundColor(Brand.orange).lineSpacing(3)
+                }
+                Text("结果直接来自 Apple 官方 OCSP（ocsp.apple.com），不依赖任何证书站的反馈。")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(Brand.textMuted)
+                    .lineSpacing(2)
+            }
+        }
+    }
+
+    private func ocspText(_ s: String?) -> String {
+        switch (s ?? "").lowercased() {
+        case "good": return "有效（good）"
+        case "revoked": return "已吊销 / 封禁（revoked）"
+        case "unknown": return "Apple 未收录（unknown）"
+        default: return "未取到结果"
+        }
+    }
+
+    private func runCheck(_ c: LocalCert) {
+        guard !checking.contains(c.id) else { return }
+        checking.insert(c.id)
+        checkErrors[c.id] = nil
+        Task {
+            do {
+                let r = try await state.inspectCert(c)
+                checkResults[c.id] = r
+                state.showToast(.init(text: "\(c.name)：\(r.label)", isError: r.isBad))
+            } catch {
+                checkErrors[c.id] = error.localizedDescription
+            }
+            checking.remove(c.id)
         }
     }
 

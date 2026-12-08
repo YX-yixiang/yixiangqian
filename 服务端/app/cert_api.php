@@ -1640,6 +1640,47 @@ function cert_api_state_of(bool $hasCert, array $meta, string $message = ''): ar
  * 证书状态检测：并行查询指定接口（不指定则查全部启用接口），
  * 返回每个站点的证书编号、到期时间、剩余天数与状态（正常 / 即将过期 / 已过期 / 已注销封禁）。
  */
+/**
+ * 本地证书库逐本真实体检（不问任何证书站）：
+ * 从 certs 表拿描述文件 → 提取开发者证书 → Apple OCSP，并判断该设备是否在名单里。
+ */
+function cert_api_local_health(string $udid): array
+{
+    $out = [];
+    try {
+        $rows = DB::all('SELECT `id`,`name`,`prov_path`,`status` FROM `certs` ORDER BY `id` ASC');
+    } catch (Throwable $e) {
+        return $out;
+    }
+    foreach ($rows as $r) {
+        $path = (string) ($r['prov_path'] ?? '');
+        if ($path === '') continue;
+        $abs = $path[0] === '/' ? $path : (BASE_PATH . '/' . ltrim($path, '/'));
+        if (!is_file($abs)) continue;
+        $prov = Provision::parse($abs);
+        $deviceOK = $prov['raw_ok'] ? Provision::allowsUdid($prov, $udid) : null;
+        if ($deviceOK === false) continue; // 这本本来就装不到该设备，不占列表
+        $h = cert_health_check((string) file_get_contents($abs), 21600, false);
+        $label = (string) $h['label'];
+        if (!empty($h['revoked'])) $label = '已被 Apple 吊销 / 封禁';
+        $out[] = [
+            'id'          => 0,
+            'name'        => '本地证书 · ' . (string) $r['name'],
+            'cert_name'   => (string) ($h['subject'] ?? ''),
+            'has_cert'    => true,
+            'cert_id'     => (string) ($r['id'] ?? ''),
+            'expire_at'   => (string) ($h['expire_at'] ?? ''),
+            'days_left'   => $h['days_left'] ?? null,
+            'state'       => (string) $h['state'],
+            'state_label' => $label . ($h['age_days'] !== null ? '（已签发 ' . (int) $h['age_days'] . ' 天）' : ''),
+            'message'     => 'Apple OCSP：' . (string) ($h['ocsp_status'] ?: 'unknown')
+                . ($deviceOK === true ? ' · 设备在名单内' : ''),
+            'http_code'   => 200,
+        ];
+    }
+    return $out;
+}
+
 function cert_api_status_check(string $udid, int $endpointId = 0): array
 {
     $udid = strtoupper(trim($udid));
@@ -1666,6 +1707,10 @@ function cert_api_status_check(string $udid, int $endpointId = 0): array
             'message'     => $local['has_cert'] ? ('匹配 ' . (int) $local['cert_count'] . ' 个证书') : '本地证书库没有该设备',
             'http_code'   => 0,
         ];
+        // 本地证书库也逐本问 Apple OCSP，不再只看「有没有签名记录」
+        foreach (cert_api_local_health($udid) as $c) {
+            $list[] = $c;
+        }
     }
     foreach ($sources as $s) {
         $meta = [

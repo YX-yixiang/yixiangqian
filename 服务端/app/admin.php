@@ -117,6 +117,79 @@ function admin_flash_out(): string
 
 /* ================= 登录 ================= */
 
+/** 后台登录审计表：谁、什么时候、从哪个 IP、用什么设备登的，成功失败都记 */
+function admin_login_log_table(): void
+{
+    static $done = false;
+    if ($done) return;
+    $done = true;
+    DB::run("CREATE TABLE IF NOT EXISTS `admin_login_logs` (
+        `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+        `username` VARCHAR(64) NOT NULL DEFAULT '',
+        `admin_id` INT NOT NULL DEFAULT 0,
+        `ok` TINYINT NOT NULL DEFAULT 0,
+        `ip` VARCHAR(45) NOT NULL DEFAULT '',
+        `ua` VARCHAR(400) NOT NULL DEFAULT '',
+        `device` VARCHAR(120) NOT NULL DEFAULT '',
+        `reason` VARCHAR(120) NOT NULL DEFAULT '',
+        `created_at` DATETIME NOT NULL,
+        PRIMARY KEY (`id`),
+        KEY `idx_ip` (`ip`),
+        KEY `idx_time` (`created_at`)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+}
+
+/** 从 UA 里认出设备与系统，方便一眼看出是不是自己的机器 */
+function admin_ua_device(string $ua): string
+{
+    $os = '未知系统';
+    if (preg_match('/Windows NT ([0-9.]+)/', $ua, $m)) {
+        $map = ['10.0' => 'Windows 10/11', '6.3' => 'Windows 8.1', '6.1' => 'Windows 7'];
+        $os = $map[$m[1]] ?? ('Windows NT ' . $m[1]);
+    } elseif (preg_match('/iPhone OS ([0-9_]+)/', $ua, $m)) {
+        $os = 'iOS ' . str_replace('_', '.', $m[1]);
+    } elseif (preg_match('/iPad.*OS ([0-9_]+)/', $ua, $m)) {
+        $os = 'iPadOS ' . str_replace('_', '.', $m[1]);
+    } elseif (preg_match('/Mac OS X ([0-9_]+)/', $ua, $m)) {
+        $os = 'macOS ' . str_replace('_', '.', $m[1]);
+    } elseif (preg_match('/Android ([0-9.]+)/', $ua, $m)) {
+        $os = 'Android ' . $m[1];
+    } elseif (stripos($ua, 'Linux') !== false) {
+        $os = 'Linux';
+    }
+    $kind = '电脑';
+    if (stripos($ua, 'iPhone') !== false) $kind = 'iPhone';
+    elseif (stripos($ua, 'iPad') !== false) $kind = 'iPad';
+    elseif (stripos($ua, 'Android') !== false) $kind = '安卓手机';
+    elseif (stripos($ua, 'Macintosh') !== false) $kind = 'Mac';
+    $br = '未知浏览器';
+    foreach (['Edg' => 'Edge', 'OPR' => 'Opera', 'MicroMessenger' => '微信内置', 'QQBrowser' => 'QQ浏览器',
+              'Chrome' => 'Chrome', 'Firefox' => 'Firefox', 'Safari' => 'Safari'] as $k => $v) {
+        if (stripos($ua, $k) !== false) { $br = $v; break; }
+    }
+    return $kind . ' · ' . $os . ' · ' . $br;
+}
+
+function admin_login_record(string $username, bool $ok, int $adminId = 0, string $reason = ''): void
+{
+    try {
+        admin_login_log_table();
+        $ua = substr((string) ($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 400);
+        DB::insert('admin_login_logs', [
+            'username' => mb_substr($username, 0, 64),
+            'admin_id' => $adminId,
+            'ok' => $ok ? 1 : 0,
+            'ip' => client_ip(),
+            'ua' => $ua,
+            'device' => admin_ua_device($ua),
+            'reason' => $reason,
+            'created_at' => now(),
+        ]);
+    } catch (Throwable $e) {
+        // 审计失败不能挡住登录本身
+    }
+}
+
 function admin_page_login(bool $logged): void
 {
     if ($logged) {
@@ -131,9 +204,11 @@ function admin_page_login(bool $logged): void
         if ($row && password_verify($p, $row['password'])) {
             $_SESSION['admin'] = ['id' => (int) $row['id'], 'username' => $row['username']];
             DB::update('admins', ['last_at' => now()], 'id=?', [(int) $row['id']]);
+            admin_login_record($u, true, (int) $row['id']);
             header('Location: ' . admin_url());
             exit;
         }
+        admin_login_record($u, false, (int) ($row['id'] ?? 0), $row ? '密码错误' : '账号不存在');
         $err = '账号或密码错误';
     }
     $name = h(setting('site_name', '艺祥签'));
@@ -484,6 +559,58 @@ function admin_handle_post(string $page): void
                 }
                 DB::delete('versions', 'id=?', [(int) $_POST['id']]);
                 admin_flash($deleted ? '版本记录和服务器安装包已删除' : '版本记录已删除（未找到可删除的安装包）');
+            } elseif ($act === 'bulk_delete') {
+                $ids = array_values(array_filter(array_map('intval', (array) ($_POST['ids'] ?? []))));
+                if (!$ids) {
+                    admin_flash('请先勾选要清理的版本记录', 'error');
+                    break;
+                }
+                // 线上正在下发的那一版不允许删，避免客户端更新链路断掉
+                $latest = (int) DB::val("SELECT id FROM `versions` WHERE `platform`='ios' ORDER BY `id` DESC LIMIT 1");
+                $kept = 0; $removed = 0; $files = 0;
+                foreach ($ids as $vid) {
+                    if ($vid === $latest) { $kept++; continue; }
+                    $row = DB::one('SELECT * FROM `versions` WHERE `id`=?', [$vid]);
+                    if (!$row) continue;
+                    $f = trim((string) ($row['file'] ?? ''));
+                    if ($f !== '' && !preg_match('#^https?://#i', $f)) {
+                        $rel = ltrim($f, '/');
+                        if (strpos($rel, 'storage/') === 0) $rel = substr($rel, 8);
+                        foreach (array_unique([
+                            storage_sub($rel),
+                            app_config('storage') . '/' . ltrim($f, '/'),
+                            app_config('storage') . '/app/' . basename($f),
+                        ]) as $p) {
+                            if (is_file($p)) { @unlink($p); $files++; }
+                        }
+                    }
+                    DB::delete('versions', 'id=?', [$vid]);
+                    $removed++;
+                }
+                admin_flash('已清理 ' . $removed . ' 条版本记录'
+                    . ($files > 0 ? '、' . $files . ' 个安装包' : '')
+                    . ($kept > 0 ? '；当前线上版本已自动保留' : ''));
+            } elseif ($act === 'clean_old') {
+                // 一键只留最近 N 条
+                $keep = max(1, (int) ($_POST['keep'] ?? 5));
+                $latest = (int) DB::val("SELECT id FROM `versions` WHERE `platform`='ios' ORDER BY `id` DESC LIMIT 1");
+                $old = DB::all("SELECT id FROM `versions` ORDER BY `id` DESC LIMIT 1000 OFFSET $keep");
+                $n = 0;
+                foreach ($old as $r) {
+                    $vid = (int) $r['id'];
+                    if ($vid === $latest) continue;
+                    DB::delete('versions', 'id=?', [$vid]);
+                    $n++;
+                }
+                admin_flash('已清理 ' . $n . ' 条旧版本记录，保留最近 ' . $keep . ' 条');
+            }
+            break;
+
+        case 'logs':
+            if (($_POST['act'] ?? '') === 'login_log_clear') {
+                admin_login_log_table();
+                DB::run('DELETE FROM `admin_login_logs`');
+                admin_flash('后台登录记录已清空');
             }
             break;
 
@@ -762,6 +889,16 @@ function admin_handle_post(string $page): void
             break;
 
         case 'settings':
+            if (($_POST['act'] ?? '') === 'mail_test') {
+                $to = trim((string) ($_POST['to'] ?? ''));
+                if (!email_valid($to)) {
+                    admin_flash('请填写正确的收件邮箱', 'error');
+                } else {
+                    $r = mail_send($to, '艺祥签发信测试', "这是一封测试邮件。\r\n收到说明 SMTP 配置正确，可以开启邮箱验证码了。\r\n时间：" . now());
+                    admin_flash($r['ok'] ? ('测试邮件已发往 ' . $to . '，去收件箱（含垃圾箱）看看') : ('发送失败：' . $r['msg']), $r['ok'] ? 'ok' : 'error');
+                }
+                break;
+            }
             foreach (['site_name', 'site_url', 'upload_limit_mb',
                       'zsign_path', 'allow_source',
                       'about_text', 'support_contact',

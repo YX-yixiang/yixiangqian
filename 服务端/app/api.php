@@ -26,6 +26,9 @@ function api_dispatch(string $path, string $method): void
         case 'POST /mail/send-code':
             api_mail_send_code();
             break;
+        case 'POST /cert/inspect':
+            api_cert_inspect();
+            break;
         case 'GET /mail/status':
             ok(['enabled' => mail_ready()]);
             break;
@@ -321,6 +324,100 @@ function api_account_me(): void
         'device'   => trim(($user['model'] ?: '') . ' ' . ($user['system'] ?: '')),
         'created_at' => $user['created_at'],
     ] + user_public_payload($user));
+}
+
+/**
+ * POST /cert/inspect —— 单本证书的真实体检，完全不问证书站。
+ * App 把本地 .mobileprovision 原文（base64）传上来，服务端只做两件事：
+ *   1) 从描述文件里取出开发者证书；
+ *   2) 直接拿这本证书去问 Apple 官方 OCSP（ocsp.apple.com），得到 good / revoked。
+ * 再叠加描述文件本身的到期、设备名单、权限，判断能不能用。
+ * 注意：这里只做「查询」，签名 / 安装 / 取 UDID 依旧全部在设备本机完成。
+ */
+function api_cert_inspect(): void
+{
+    @set_time_limit(90);
+    $b64 = (string) req('provision', '');
+    if ($b64 === '') fail('缺少描述文件内容');
+    $raw = base64_decode(preg_replace('/\s+/', '', $b64) ?? '', true);
+    if ($raw === false || strlen($raw) < 64) fail('描述文件内容无法解码');
+    if (strlen($raw) > 4 * 1024 * 1024) fail('描述文件过大');
+
+    $tmp = sys_get_temp_dir() . '/yxq_ins_' . bin2hex(random_bytes(6)) . '.mobileprovision';
+    file_put_contents($tmp, $raw);
+    try {
+        $force = (int) req('force', 0) === 1;
+        $h = cert_health_check($raw, $force ? 0 : 21600, $force);
+        $prov = Provision::parse($tmp);
+    } finally {
+        @unlink($tmp);
+    }
+
+    $udid = strtoupper(trim((string) req('udid', '')));
+    $deviceOK = null;
+    if ($udid !== '' && $prov['raw_ok']) {
+        $deviceOK = Provision::allowsUdid($prov, $udid);
+    }
+    $provExpired = false;
+    $provLeft = null;
+    if (!empty($prov['expire_at'])) {
+        $provLeft = (int) floor((strtotime((string) $prov['expire_at']) - time()) / 86400);
+        $provExpired = $provLeft < 0;
+    }
+
+    // 综合结论：吊销 / 封禁 > 过期 > 设备不在名单 > 超龄 > 正常
+    $state = (string) ($h['state'] ?? 'unknown');
+    $label = (string) ($h['label'] ?? '未确认');
+    $detail = [];
+    if (!empty($h['revoked'])) {
+        $state = 'revoked';
+        $label = '已被 Apple 吊销 / 封禁';
+        $detail[] = '这本证书已被 Apple 撤销，装上去会闪退或提示无法验证，必须换证书。';
+    } elseif ($provExpired) {
+        $state = 'expired';
+        $label = '描述文件已过期';
+        $detail[] = '描述文件本身已过期，即使证书没吊销也装不上。';
+    } elseif (!empty($h['expired'])) {
+        $state = 'expired';
+        $label = '证书已过期';
+    } elseif ($deviceOK === false) {
+        $state = 'no_device';
+        $label = '设备不在名单';
+        $detail[] = '证书本身正常，但这本描述文件的设备名单里没有当前设备，装不上。';
+    } elseif (!empty($h['too_old'])) {
+        $state = 'too_old';
+        $label = '签发已超 365 天';
+    }
+
+    ok([
+        'state'        => $state,
+        'label'        => $label,
+        'detail'       => implode(' ', $detail),
+        'revoked'      => (bool) ($h['revoked'] ?? false),
+        'expired'      => (bool) ($h['expired'] ?? false) || $provExpired,
+        'too_old'      => (bool) ($h['too_old'] ?? false),
+        'ocsp_status'  => (string) ($h['ocsp_status'] ?? 'unknown'),
+        'ocsp_message' => (string) ($h['message'] ?? ''),
+        'subject'      => (string) ($h['subject'] ?? ''),
+        'serial'       => (string) ($h['fp'] ?? ''),
+        'issued_at'    => (string) ($h['issued_at'] ?? ''),
+        'expire_at'    => (string) ($h['expire_at'] ?? ''),
+        'age_days'     => $h['age_days'] ?? null,
+        'days_left'    => $h['days_left'] ?? null,
+        'checked_at'   => (string) ($h['checked_at'] ?? now()),
+        'profile'      => [
+            'name'        => (string) $prov['name'],
+            'uuid'        => (string) $prov['uuid'],
+            'team_id'     => (string) $prov['team_id'],
+            'app_id'      => (string) $prov['app_id'],
+            'expire_at'   => (string) ($prov['expire_at'] ?? ''),
+            'days_left'   => $provLeft,
+            'device_count'=> count($prov['devices']),
+            'all_devices' => (bool) $prov['all_devices'],
+            'device_ok'   => $deviceOK,
+        ],
+        'source'       => 'apple_ocsp',
+    ], $label);
 }
 
 /** POST /mail/send-code  发邮箱验证码，scene=register|rebind */
@@ -867,9 +964,16 @@ function api_plugins(): void
             'updated'     => (string) ($r['created_at'] ?? ''),
         ];
     }
+    $pu = auth_user(false);
+    $pudid = strtoupper(trim((string) ($_GET['udid'] ?? ($pu['udid'] ?? ''))));
+    $needUnlock = (int) setting('plugin_need_unlock', 1) === 1 && !appstore_public();
     ok([
         'categories' => ['微信插件', '其他插件'],
         'items'      => $items,
+        'need_unlock' => $needUnlock,
+        'unlocked'   => $needUnlock ? ($pudid !== '' && appstore_device_unlocked($pudid)) : true,
+        'udid'       => $pudid,
+        'unlock_url' => (string) setting('appstore_unlock_url', site_url() . '/appstore/unlock'),
     ]);
 }
 
@@ -888,6 +992,20 @@ function api_plugin_file(): void
     $row = DB::one('SELECT * FROM `apps` WHERE `id`=? AND `status`=1 AND `requires_sign`=0', [$id]);
     if (!$row) {
         fail('插件不存在或已下架', 404);
+    }
+    // 插件库和软件源共用同一套 UDID 解锁：源没解锁，插件也下不了
+    if ((int) setting('plugin_need_unlock', 1) === 1 && !appstore_public()) {
+        $udid = strtoupper(trim((string) ($_GET['udid'] ?? '')));
+        if ($udid === '') {
+            $u = auth_user(false);
+            $udid = strtoupper(trim((string) ($u['udid'] ?? '')));
+        }
+        if ($udid === '') {
+            fail('请先在 App 里获取本机 UDID，插件库与软件源共用同一套解锁', 403);
+        }
+        if (!appstore_device_unlocked($udid)) {
+            fail('当前设备未解锁，插件库与软件源同步锁定，请先用解锁码解锁', 403);
+        }
     }
     try {
         DB::run('UPDATE `apps` SET `downloads`=`downloads`+1 WHERE `id`=?', [$id]);

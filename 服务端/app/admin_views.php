@@ -705,15 +705,43 @@ function admin_page_versions(): void
     echo '<label class="span2">客户端 IPA 安装包<input type="file" name="ipa" accept=".ipa"></label>';
     echo '<label>强制更新<select name="force"><option value="0">否</option><option value="1">是</option></select></label>';
     echo '<div class="span2"><button class="btn primary">发布版本</button><span class="muted">客户端启动时会调用 /api/v1/version/check 做比较</span></div></form></div>';
-    echo '<table class="table"><thead><tr><th>ID</th><th>版本</th><th>Build</th><th>说明</th><th>强制</th><th>时间</th><th>操作</th></tr></thead><tbody>';
+    $latestId = (int) DB::val("SELECT id FROM `versions` WHERE `platform`='ios' ORDER BY `id` DESC LIMIT 1");
+    echo '<div class="panel"><div class="panel-head"><h2>版本记录</h2><div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">';
+    echo '<button type="button" class="btn" onclick="yxqVerAll(true)">全选</button>';
+    echo '<button type="button" class="btn" onclick="yxqVerAll(false)">全不选</button>';
+    echo '<button type="button" class="btn" onclick="yxqVerOld()">只选旧版本</button>';
+    echo '<button type="button" class="btn danger" onclick="yxqVerBulk()">批量清理选中</button>';
+    echo '<form method="post" class="inline" onsubmit="return confirm(\'只保留最近 5 条版本记录，其余全部清理？\')">'
+       . '<input type="hidden" name="_csrf" value="' . csrf() . '"><input type="hidden" name="act" value="clean_old">'
+       . '<input type="hidden" name="keep" value="5"><button class="btn">一键只留最近 5 条</button></form>';
+    echo '</div></div>';
+    echo '<p class="muted">勾选后点「批量清理选中」，会同时删掉这些记录对应的服务器安装包。<b>当前线上版本（ID ' . $latestId . '）不会被删除</b>，避免客户端更新链路断掉。</p>';
+    echo '<form method="post" id="yxqVerBulkForm"><input type="hidden" name="_csrf" value="' . csrf() . '"><input type="hidden" name="act" value="bulk_delete"></form>';
+    echo '<table class="table"><thead><tr><th style="width:38px"><input type="checkbox" onclick="yxqVerAll(this.checked)" style="width:auto"></th><th>ID</th><th>版本</th><th>Build</th><th>说明</th><th>强制</th><th>时间</th><th>操作</th></tr></thead><tbody>';
     foreach ($rows as $v) {
-        echo '<tr><td>' . $v['id'] . '</td><td><b>' . h($v['version']) . '</b></td><td>' . h($v['build']) . '</td><td><small>' . h(mb_substr((string) $v['note'], 0, 50)) . '</small></td><td>' . ((int) $v['force'] ? '是' : '否') . '</td><td><small>' . h($v['created_at']) . '</small></td>';
-        echo '<td class="ops"><form method="post" class="inline"><input type="hidden" name="_csrf" value="' . csrf() . '"><input type="hidden" name="id" value="' . $v['id'] . '"><input type="hidden" name="act" value="delete"><button class="btn xs danger">删除</button></form></td></tr>';
+        $isLive = (int) $v['id'] === $latestId;
+        echo '<tr><td>' . ($isLive
+            ? '<span class="tag ok" title="线上版本，不参与批量清理">线上</span>'
+            : '<input type="checkbox" class="yxq-ver-cb" name="ids[]" value="' . (int) $v['id'] . '" form="yxqVerBulkForm" style="width:auto">') . '</td>';
+        echo '<td>' . $v['id'] . '</td><td><b>' . h($v['version']) . '</b>' . ($isLive ? ' <span class="tag ok">当前下发</span>' : '') . '</td><td>' . h($v['build']) . '</td><td><small>' . h(mb_substr((string) $v['note'], 0, 50)) . '</small></td><td>' . ((int) $v['force'] ? '是' : '否') . '</td><td><small>' . h($v['created_at']) . '</small></td>';
+        echo '<td class="ops"><form method="post" class="inline"' . ($isLive ? ' onsubmit="return confirm(\'这是当前线上版本，删除后客户端将无法更新，确定？\')"' : '') . '><input type="hidden" name="_csrf" value="' . csrf() . '"><input type="hidden" name="id" value="' . $v['id'] . '"><input type="hidden" name="act" value="delete"><button class="btn xs danger">删除</button></form></td></tr>';
     }
     if (!$rows) {
-        echo '<tr><td colspan="7" class="empty">暂无版本</td></tr>';
+        echo '<tr><td colspan="8" class="empty">暂无版本</td></tr>';
     }
-    echo '</tbody></table>';
+    echo '</tbody></table></div>';
+    echo <<<JS
+<script>
+function yxqVerAll(on){ document.querySelectorAll('.yxq-ver-cb').forEach(function(c){ c.checked = !!on; }); }
+function yxqVerOld(){ var a=document.querySelectorAll('.yxq-ver-cb'); a.forEach(function(c,i){ c.checked = i>0; }); }
+function yxqVerBulk(){
+  var n = document.querySelectorAll('.yxq-ver-cb:checked').length;
+  if(!n){ alert('先勾选要清理的版本记录'); return; }
+  if(!confirm('确定清理选中的 ' + n + ' 条版本记录？对应的安装包也会一并删除。')) return;
+  document.getElementById('yxqVerBulkForm').submit();
+}
+</script>
+JS;
 }
 
 /* ---------------- 软件源 ---------------- */
@@ -989,6 +1017,47 @@ function admin_sources_modal_html(): void
 /* ---------------- 日志 ---------------- */
 function admin_page_logs(): void
 {
+    $tab = (string) ($_GET['tab'] ?? 'run');
+    if (!in_array($tab, ['run', 'login'], true)) $tab = 'run';
+    $base = admin_url('logs');
+    echo '<div class="tabs">';
+    echo '<a class="' . ($tab === 'run' ? 'on' : '') . '" href="' . $base . '?tab=run">运行日志</a>';
+    echo '<a class="' . ($tab === 'login' ? 'on' : '') . '" href="' . $base . '?tab=login">后台登录记录</a>';
+    echo '</div>';
+
+    if ($tab === 'login') {
+        admin_login_log_table();
+        $page = page_param();
+        $size = 30;
+        $total = (int) DB::val('SELECT COUNT(*) FROM `admin_login_logs`');
+        $rows  = DB::all("SELECT * FROM `admin_login_logs` ORDER BY `id` DESC LIMIT " . (($page - 1) * $size) . ",$size");
+        $fail24 = (int) DB::val("SELECT COUNT(*) FROM `admin_login_logs` WHERE `ok`=0 AND `created_at`>?", [date('Y-m-d H:i:s', time() - 86400)]);
+        $ips24  = (int) DB::val("SELECT COUNT(DISTINCT ip) FROM `admin_login_logs` WHERE `created_at`>?", [date('Y-m-d H:i:s', time() - 86400)]);
+        echo '<div class="stat-grid">';
+        echo '<div class="stat"><i>24 小时登录失败</i><b>' . $fail24 . '</b><span>次数多说明有人在试密码</span></div>';
+        echo '<div class="stat"><i>24 小时来源 IP</i><b>' . $ips24 . '</b><span>出现陌生 IP 要立刻改密码</span></div>';
+        echo '<div class="stat"><i>累计记录</i><b>' . $total . '</b><span>成功与失败都留痕</span></div>';
+        echo '</div>';
+        echo '<div class="panel"><div class="panel-head"><h2>后台登录记录</h2>'
+           . '<form method="post" class="inline" onsubmit="return confirm(\'清空全部登录记录？\')">'
+           . '<input type="hidden" name="_csrf" value="' . csrf() . '"><input type="hidden" name="act" value="login_log_clear">'
+           . '<button class="btn xs danger">清空记录</button></form></div>';
+        echo '<table class="table"><thead><tr><th>#</th><th>时间</th><th>账号</th><th>结果</th><th>IP</th><th>设备 / 系统 / 浏览器</th><th>说明</th></tr></thead><tbody>';
+        foreach ($rows as $l) {
+            $ok = (int) $l['ok'] === 1;
+            echo '<tr><td>' . (int) $l['id'] . '</td><td><small>' . h($l['created_at']) . '</small></td>'
+               . '<td><b>' . h($l['username'] ?: '—') . '</b></td>'
+               . '<td><span class="tag ' . ($ok ? 'ok' : 'danger') . '">' . ($ok ? '登录成功' : '登录失败') . '</span></td>'
+               . '<td class="mono"><small>' . h($l['ip']) . '</small></td>'
+               . '<td><small>' . h($l['device']) . '</small><br><small class="muted" title="' . h($l['ua']) . '">' . h(mb_substr((string) $l['ua'], 0, 60)) . '</small></td>'
+               . '<td><small>' . h($l['reason'] ?: '—') . '</small></td></tr>';
+        }
+        if (!$rows) echo '<tr><td colspan="7" class="empty">还没有登录记录</td></tr>';
+        echo '</tbody></table></div>';
+        echo pager($total, $page, $size, $base . '?tab=login&');
+        return;
+    }
+
     $page = page_param();
     $size = 30;
     $total = (int) DB::val('SELECT COUNT(*) FROM `sign_logs`');
@@ -1001,7 +1070,7 @@ function admin_page_logs(): void
         echo '<tr><td colspan="7" class="empty">暂无日志</td></tr>';
     }
     echo '</tbody></table>';
-    echo pager($total, $page, $size, admin_url('logs') . '?');
+    echo pager($total, $page, $size, admin_url('logs') . '?tab=run&');
 }
 
 /* ---------------- 发卡商城 ---------------- */
@@ -1159,6 +1228,46 @@ function admin_page_settings(): void
         echo '</label>';
     }
     echo '<div class="span2"><button class="btn primary">保存设置</button><span class="muted">修改 site_url 后需重新生成安装链接</span></div></form></div>';
+
+    /* 邮箱验证码：服务商一键填充 + 测试发信 */
+    $ready = mail_ready();
+    echo '<div class="panel"><div class="panel-head"><h2>邮箱验证码 · 发信通道</h2><span class="tag ' . ($ready ? 'ok' : 'warn') . '">' . ($ready ? '已开启' : '未开启') . '</span></div>';
+    echo '<p class="muted">先点下面的服务商按钮自动填好服务器/端口/加密方式，再回到上方填「SMTP 账号」和「授权码」并保存。'
+       . '163 邮箱在网页版「设置 → POP3/SMTP/IMAP」开启服务后生成<b>授权码</b>；QQ 邮箱在「设置 → 账户」开启 SMTP 后生成授权码。都不是邮箱登录密码。</p>';
+    echo '<div style="display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 16px">';
+    foreach ([
+        ['163 邮箱', 'smtp.163.com', 465, 'ssl'],
+        ['126 邮箱', 'smtp.126.com', 465, 'ssl'],
+        ['QQ 邮箱', 'smtp.qq.com', 465, 'ssl'],
+        ['Foxmail', 'smtp.qq.com', 465, 'ssl'],
+        ['Gmail', 'smtp.gmail.com', 465, 'ssl'],
+        ['Outlook', 'smtp.office365.com', 587, 'tls'],
+        ['阿里企业邮', 'smtp.qiye.aliyun.com', 465, 'ssl'],
+        ['腾讯企业邮', 'smtp.exmail.qq.com', 465, 'ssl'],
+    ] as $p) {
+        [$label, $host, $port, $sec] = $p;
+        echo '<button type="button" class="btn" onclick="yxqMailPreset(' . h(json_encode($host)) . ',' . (int) $port . ',' . h(json_encode($sec)) . ')">' . h($label) . '</button>';
+    }
+    echo '</div>';
+    echo '<form method="post" class="grid-form"><input type="hidden" name="_csrf" value="' . csrf() . '"><input type="hidden" name="act" value="mail_test">';
+    echo '<label class="span2">测试收件地址<input name="to" placeholder="填你自己的邮箱，点下面按钮收一封测试信"></label>';
+    echo '<div class="span2"><button class="btn primary">发送测试邮件</button><span class="muted" style="margin-left:12px">失败会直接把 SMTP 原始报错和原因显示出来</span></div></form>';
+    echo '<ul class="kv" style="margin-top:14px">';
+    echo '<li><span>当前服务器</span><b>' . h(setting('mail_host', '未填') ?: '未填') . ':' . (int) setting('mail_port', 465) . ' · ' . h(setting('mail_secure', 'ssl')) . '</b></li>';
+    echo '<li><span>SMTP 账号</span><b>' . h(setting('mail_user', '未填') ?: '未填') . '</b></li>';
+    echo '<li><span>授权码</span><b>' . (setting('mail_pass', '') !== '' ? '已填写' : '未填写') . '</b></li>';
+    echo '</ul>';
+    echo <<<JS
+<script>
+function yxqMailPreset(host, port, sec){
+  var f = document.querySelector('form.grid-form');
+  var set = function(n, v){ var el = document.querySelector('[name="'+n+'"]'); if(el){ el.value = v; el.style.background='#fff7e0'; } };
+  set('mail_host', host); set('mail_port', port); set('mail_secure', sec);
+  alert('已填入 ' + host + ':' + port + '（' + sec + '）\\n请继续填写 SMTP 账号与授权码，然后点「保存设置」。');
+}
+</script>
+JS;
+    echo '</div>';
 }
 
 /* ---------------- 账号 ---------------- */
