@@ -11,13 +11,15 @@ import UniformTypeIdentifiers
 // MARK: - 文件夹
 
 enum FileFolder: String, CaseIterable, Identifiable {
-    case imported, downloaded, signed, certs, tweaks, trash
+    case imported, downloaded, extracted, appIcons, signed, certs, tweaks, trash
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .imported:   return "导入的文件"
         case .downloaded: return "下载的 IPA"
+        case .extracted:  return "解压的应用"
+        case .appIcons:   return "应用图标"
         case .signed:     return "已签名的 IPA"
         case .certs:      return "导入的证书"
         case .tweaks:     return "Tweaks"
@@ -29,6 +31,8 @@ enum FileFolder: String, CaseIterable, Identifiable {
         switch self {
         case .certs: return "checkmark.seal.fill"
         case .trash: return "trash.fill"
+        case .extracted: return "shippingbox.fill"
+        case .appIcons: return "app.badge.fill"
         default:     return "folder.fill"
         }
     }
@@ -42,6 +46,7 @@ struct FileEntry: Identifiable {
         case plugin(PluginFile)
         case cert(LocalCert)
         case plain(URL)
+        case folder(URL)
         case trashed(TrashItem)
     }
 
@@ -51,6 +56,8 @@ struct FileEntry: Identifiable {
     var size: Int
     var date: String
     var kind: Kind
+    /// 解包目录用它显示应用自己的图标（对齐芒果签的文件夹图标做法）
+    var iconPath: String = ""
 }
 
 // MARK: - 文件页
@@ -106,6 +113,7 @@ struct FilesView: View {
 
     private var totalCount: Int {
         importedEntries.count + downloadedEntries.count + signedEntries.count
+            + extractedEntries.count + AppIconLibrary.list().count
             + certs.items.count + plugins.items.count + trash.items.count
     }
 
@@ -222,6 +230,12 @@ struct FilesView: View {
         case .downloaded:
             let n = downloadedEntries.count
             return n == 0 ? "从软件源下载的安装包" : "\(n) 项 · 来自软件源"
+        case .extracted:
+            let n = extractedEntries.count
+            return n == 0 ? "下载 / 导入后自动解包，可进去看包内文件" : "\(n) 个 · 点进去翻包内文件"
+        case .appIcons:
+            let n = AppIconLibrary.list().count
+            return n == 0 ? "每个应用的图标单独存这里" : "\(n) 张 · 可预览 / 存相册"
         case .signed:
             let n = signedEntries.count
             return n == 0 ? "已签名 IPA 存放目录" : "\(n) 项 · 可直接安装"
@@ -368,6 +382,20 @@ struct FilesView: View {
                       date: FileInbox.dateText(of: url), kind: .plain(url))
         }
     }
+
+    /// 解压后的应用：每个 IPA 对应一个解包目录，点进去直接翻 Payload 里的文件
+    private var extractedEntries: [FileEntry] {
+        pending.items.map { app in
+            let ipa = pending.url(for: app)
+            if let dir = WorkspaceCache.readyDir(for: ipa) {
+                return FileEntry(id: "x-\(app.id)", name: app.name, type: "已解压 · 可浏览",
+                                 size: app.size, date: app.addedAt, kind: .folder(dir),
+                                 iconPath: app.iconPath ?? app.icon)
+            }
+            return FileEntry(id: "x-\(app.id)", name: app.name, type: "未解压 · 点右上解包",
+                             size: app.size, date: app.addedAt, kind: .pending(app))
+        }
+    }
 }
 
 // MARK: - 文件夹详情
@@ -384,6 +412,8 @@ struct FolderDetailView: View {
     @State private var showCertImport = false
     @State private var confirmPurge: TrashItem?
     @State private var confirmEmpty = false
+    @State private var browse: BrowseTarget?
+    @State private var unpacking = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -396,6 +426,8 @@ struct FolderDetailView: View {
                 List {
                     ForEach(entries) { e in
                         row(e)
+                            .contentShape(Rectangle())
+                            .onTapGesture { open(e) }
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.hidden)
                             .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
@@ -431,12 +463,19 @@ struct FolderDetailView: View {
                     Button("清空") { confirmEmpty = true }.foregroundColor(Brand.red)
                 } else if folder == .imported || folder == .tweaks {
                     Button("导入") { pickFile() }.foregroundColor(Brand.accent)
+                } else if folder == .extracted && !pending.items.isEmpty {
+                    Button(unpacking ? "解包中…" : "全部解包") { unpackAll() }
+                        .foregroundColor(Brand.accent)
+                        .disabled(unpacking)
                 }
             }
         }
 
         .sheet(isPresented: $showCertImport) {
             ImportCertSheet().environmentObject(state)
+        }
+        .sheet(item: $browse) { t in
+            FolderBrowserSheet(target: t)
         }
         .alert("彻底删除？", isPresented: Binding(get: { confirmPurge != nil }, set: { if !$0 { confirmPurge = nil } })) {
             Button("删除", role: .destructive) {
@@ -471,6 +510,8 @@ struct FolderDetailView: View {
         switch folder {
         case .certs: return "checkmark.seal"
         case .trash: return "trash"
+        case .extracted: return "shippingbox"
+        case .appIcons: return "app.badge"
         default:      return "folder"
         }
     }
@@ -479,6 +520,8 @@ struct FolderDetailView: View {
         switch folder {
         case .imported:   return "在文件页右上「⋯」里点「导入其它文件」"
         case .downloaded: return "在软件源里点应用 → 下载到应用"
+        case .extracted:  return "下载或导入 IPA 后会自动解包；也可点右上「全部解包」"
+        case .appIcons:   return "导入 / 下载应用时会自动把图标存到这里"
         case .signed:     return "在应用页签名成功后，IPA 会出现在这里"
         case .certs:      return "点右上「导入证书」，选 .p12 和 .mobileprovision"
         case .tweaks:     return "点右上「导入」选择 dylib / deb / zip"
@@ -539,11 +582,33 @@ struct FolderDetailView: View {
                 .font(.system(size: 15)).foregroundColor(Brand.green)
                 .frame(width: 34, height: 34)
                 .background(RoundedRectangle(cornerRadius: 9).fill(Brand.green.opacity(0.15)))
-        case .plain:
-            Image(systemName: "doc.fill")
-                .font(.system(size: 15)).foregroundColor(Brand.textSecond)
-                .frame(width: 34, height: 34)
-                .background(RoundedRectangle(cornerRadius: 9).fill(Brand.cardLight))
+        case .plain(let u):
+            if FolderBrowserView.isImage(u), let img = UIImage(contentsOfFile: u.path) {
+                Image(uiImage: img)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: 34, height: 34)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            } else {
+                Image(systemName: "doc.fill")
+                    .font(.system(size: 15)).foregroundColor(Brand.textSecond)
+                    .frame(width: 34, height: 34)
+                    .background(RoundedRectangle(cornerRadius: 9).fill(Brand.cardLight))
+            }
+        case .folder:
+            if !e.iconPath.isEmpty, FileManager.default.fileExists(atPath: e.iconPath),
+               let img = UIImage(contentsOfFile: e.iconPath) {
+                Image(uiImage: img)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: 34, height: 34)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            } else {
+                Image(systemName: "shippingbox.fill")
+                    .font(.system(size: 15)).foregroundColor(Brand.accent)
+                    .frame(width: 34, height: 34)
+                    .background(RoundedRectangle(cornerRadius: 9).fill(Brand.accent.opacity(0.15)))
+            }
         case .trashed:
             Image(systemName: "trash.fill")
                 .font(.system(size: 15)).foregroundColor(Brand.textMuted)
@@ -569,6 +634,23 @@ struct FolderDetailView: View {
         case .downloaded:
             return pending.items.filter { ($0.origin ?? "local") == "download" }.map {
                 FileEntry(id: "p-\($0.id)", name: $0.name, type: "IPA", size: $0.size, date: $0.addedAt, kind: .pending($0))
+            }
+        case .extracted:
+            return pending.items.map { app in
+                let ipa = pending.url(for: app)
+                if let dir = WorkspaceCache.readyDir(for: ipa) {
+                    return FileEntry(id: "x-\(app.id)", name: app.name, type: "已解压 · 可浏览",
+                                     size: app.size, date: app.addedAt, kind: .folder(dir),
+                                     iconPath: app.iconPath ?? app.icon)
+                }
+                return FileEntry(id: "x-\(app.id)", name: app.name, type: "未解压 · 点右上解包",
+                                 size: app.size, date: app.addedAt, kind: .pending(app))
+            }
+        case .appIcons:
+            return AppIconLibrary.list().map {
+                FileEntry(id: "i-\($0.lastPathComponent)", name: $0.deletingPathExtension().lastPathComponent,
+                          type: "图标 PNG", size: FileInbox.size(of: $0),
+                          date: FileInbox.dateText(of: $0), kind: .plain($0))
             }
         case .signed:
             return FileInbox.listSigned().map {
@@ -621,6 +703,11 @@ struct FolderDetailView: View {
     // MARK: 删除 / 恢复
 
     private func delete(_ e: FileEntry) {
+        if folder == .appIcons, case .plain(let u) = e.kind {
+            AppIconLibrary.remove(u)
+            state.showToast(.init(text: "图标已删除", isError: false))
+            return
+        }
         switch e.kind {
         case .pending(let app):
             let url = pending.url(for: app)
@@ -645,10 +732,66 @@ struct FolderDetailView: View {
         case .plain(let url):
             let kind = folder == .signed ? "signed" : "imported"
             _ = trash.move([url], kind: kind, payload: nil, name: url.lastPathComponent)
+        case .folder(let url):
+            // 解包目录只是 IPA 的副本，直接删掉不影响原包，也不进回收站
+            try? FileManager.default.removeItem(at: url)
+            state.showToast(.init(text: "已删除解包目录，原 IPA 还在", isError: false))
+            return
         case .trashed:
             break
         }
         state.showToast(.init(text: "已移到回收站", isError: false))
+    }
+
+    // MARK: 点开浏览
+
+    private func open(_ e: FileEntry) {
+        switch e.kind {
+        case .folder(let url):
+            browse = BrowseTarget(url: url, title: e.name)
+        case .plain(let url):
+            if FolderBrowserView.isDir(url) {
+                browse = BrowseTarget(url: url, title: e.name)
+            } else {
+                browse = BrowseTarget(url: url, title: url.lastPathComponent)
+            }
+        case .pending(let app):
+            if folder == .extracted {
+                unpackOne(app)
+            }
+        default:
+            break
+        }
+    }
+
+    private func unpackOne(_ app: PendingApp) {
+        guard !unpacking else { return }
+        unpacking = true
+        let ipa = pending.url(for: app)
+        Task {
+            let ok = await Task.detached(priority: .userInitiated) { WorkspaceCache.prepare(ipa) }.value
+            unpacking = false
+            if ok, let dir = WorkspaceCache.readyDir(for: ipa) {
+                browse = BrowseTarget(url: dir, title: app.name)
+            } else {
+                state.showToast(.init(text: "解包失败：包可能损坏或空间不足", isError: true))
+            }
+        }
+    }
+
+    private func unpackAll() {
+        guard !unpacking else { return }
+        unpacking = true
+        let urls = pending.items.map { pending.url(for: $0) }
+        Task {
+            let n = await Task.detached(priority: .utility) { () -> Int in
+                var ok = 0
+                for u in urls where WorkspaceCache.prepare(u) { ok += 1 }
+                return ok
+            }.value
+            unpacking = false
+            state.showToast(.init(text: "已解包 \(n) / \(urls.count) 个应用", isError: n == 0))
+        }
     }
 
     private func restore(_ e: FileEntry) {

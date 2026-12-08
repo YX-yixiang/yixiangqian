@@ -1094,6 +1094,8 @@ struct AccountView: View {
     @State private var username = ""
     @State private var password = ""
     @State private var qqEmail = ""
+    @State private var emailCode = ""
+    @State private var mailOn = false
     @State private var errorText: String?
     @State private var loading = false
 
@@ -1146,6 +1148,7 @@ struct AccountView: View {
                 errorText = reason
             }
         }
+        .task { mailOn = await state.mailEnabled() }
     }
 
     private var header: some View {
@@ -1210,6 +1213,9 @@ struct AccountView: View {
             inputField(icon: "lock.fill", placeholder: "密码（6-32 位）", text: $password, secure: true)
             if isRegister {
                 inputField(icon: "envelope.fill", placeholder: "QQ 邮箱（例如 123456@qq.com）", text: $qqEmail, secure: false, keyboard: .emailAddress)
+                if mailOn {
+                    EmailCodeRow(email: qqEmail, scene: "register", code: $emailCode)
+                }
             }
         }
     }
@@ -1260,6 +1266,10 @@ struct AccountView: View {
                 errorText = "请填写正确的 QQ 邮箱"
                 return
             }
+            if mailOn && emailCode.trimmingCharacters(in: .whitespaces).count != 6 {
+                errorText = "请先获取并填写 6 位邮箱验证码"
+                return
+            }
         } else {
             guard !name.isEmpty, !password.isEmpty else {
                 errorText = "请输入账号和密码"
@@ -1271,7 +1281,8 @@ struct AccountView: View {
         Task {
             do {
                 if isRegister {
-                    _ = try await state.registerAccount(username: name, password: password, qqEmail: mail)
+                    _ = try await state.registerAccount(username: name, password: password, qqEmail: mail,
+                                                        emailCode: emailCode.trimmingCharacters(in: .whitespaces))
                 } else {
                     _ = try await state.loginAccount(username: name, password: password)
                 }
@@ -1294,6 +1305,95 @@ struct AccountView: View {
 
 
 
+// MARK: - 邮箱验证码输入行（注册 / 换绑共用）
+
+struct EmailCodeRow: View {
+    let email: String
+    let scene: String
+    @Binding var code: String
+
+    @EnvironmentObject private var state: AppState
+    @State private var left = 0
+    @State private var sending = false
+    @State private var tip: String?
+    @State private var tipBad = false
+
+    private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+
+    private var mailOK: Bool {
+        email.trimmingCharacters(in: .whitespacesAndNewlines)
+            .range(of: #"^[0-9A-Za-z._%+\-]+@(qq\.com|foxmail\.com)$"#, options: .regularExpression) != nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                HStack(spacing: 10) {
+                    Image(systemName: "number.circle.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(Brand.textMuted)
+                        .frame(width: 20)
+                    TextField("6 位邮箱验证码", text: $code)
+                        .font(.system(size: 13.5))
+                        .keyboardType(.numberPad)
+                }
+                .padding(.horizontal, 13)
+                .frame(height: 48)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Brand.cardLight)
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Brand.stroke, lineWidth: 1))
+                )
+
+                Button {
+                    send()
+                } label: {
+                    Text(left > 0 ? "\(left)s" : (sending ? "发送中" : "获取验证码"))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 92, height: 48)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(canSend ? AnyShapeStyle(Brand.gradient) : AnyShapeStyle(Brand.cardLight))
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+            }
+            if let tip {
+                Text(tip)
+                    .font(.system(size: 11))
+                    .foregroundColor(tipBad ? Brand.red : Brand.textMuted)
+                    .lineSpacing(2)
+            }
+        }
+        .onReceive(tick) { _ in
+            if left > 0 { left -= 1 }
+        }
+    }
+
+    private var canSend: Bool { mailOK && left == 0 && !sending }
+
+    private func send() {
+        guard canSend else { return }
+        sending = true
+        tip = nil
+        let mail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task {
+            do {
+                let msg = try await state.sendEmailCode(mail, scene: scene)
+                tip = msg
+                tipBad = false
+                left = 60
+            } catch {
+                tip = error.localizedDescription
+                tipBad = true
+            }
+            sending = false
+        }
+    }
+}
+
 // MARK: - 账号资料（改账号名 / 换绑 QQ 邮箱）
 
 struct AccountEditView: View {
@@ -1302,8 +1402,15 @@ struct AccountEditView: View {
 
     @State private var username = ""
     @State private var email = ""
+    @State private var emailCode = ""
+    @State private var mailOn = false
     @State private var busy = false
     @State private var errorText: String?
+
+    private var emailChanged: Bool {
+        email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            != (state.user?.qqEmail ?? "").lowercased()
+    }
 
     private var hasChange: Bool {
         let u = username.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1328,6 +1435,13 @@ struct AccountEditView: View {
                     VStack(alignment: .leading, spacing: 12) {
                         field(title: "账号名", placeholder: "3-20 位字母、数字或下划线", text: $username, keyboard: .default)
                         field(title: "QQ 邮箱", placeholder: "例如 123456@qq.com", text: $email, keyboard: .emailAddress)
+                        if mailOn && emailChanged {
+                            EmailCodeRow(email: email, scene: "rebind", code: $emailCode)
+                            Text("账号名可以随时改；换邮箱要先收验证码，验证通过才会生效。")
+                                .font(.system(size: 11))
+                                .foregroundColor(Brand.textMuted)
+                                .lineSpacing(3)
+                        }
                     }
                     .brandCard(padding: 14)
 
@@ -1361,6 +1475,7 @@ struct AccountEditView: View {
             username = state.user?.username ?? ""
             email = state.user?.qqEmail ?? ""
         }
+        .task { mailOn = await state.mailEnabled() }
     }
 
     private func field(title: String, placeholder: String, text: Binding<String>, keyboard: UIKeyboardType) -> some View {
@@ -1393,11 +1508,16 @@ struct AccountEditView: View {
             errorText = "请填写正确的 QQ 邮箱"
             return
         }
+        if mailOn && emailChanged && emailCode.trimmingCharacters(in: .whitespaces).count != 6 {
+            errorText = "换绑邮箱需要填写 6 位邮箱验证码"
+            return
+        }
         errorText = nil
         busy = true
         Task {
             do {
-                _ = try await state.updateAccount(username: name, qqEmail: mail)
+                _ = try await state.updateAccount(username: name, qqEmail: mail,
+                                                  emailCode: emailCode.trimmingCharacters(in: .whitespaces))
                 state.showToast(.init(text: "账号资料已保存", isError: false))
                 busy = false
                 dismiss()

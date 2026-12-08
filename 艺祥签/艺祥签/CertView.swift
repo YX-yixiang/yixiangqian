@@ -103,7 +103,7 @@ struct CertView: View {
                 for c in list {
                     let before = LocalCertStore.shared.items.count
                     let appId = LocalCertStore.provisionAppId(base64: c.mobileprovision)
-                    InstallLog.shared.add("拉到：\(c.name) · 来源 \(c.source) · 到期 \(c.expireAt) · AppID=\(appId.isEmpty ? "未知" : appId)")
+                    InstallLog.shared.add("拉到：\(c.name) · 证书站ID \(c.sourceId) · 到期 \(c.expireAt) · AppID=\(appId.isEmpty ? "未知" : appId)")
                     do {
                         _ = try LocalCertStore.shared.importPulled(c)
                         if LocalCertStore.shared.items.count > before { added += 1 } else { existed += 1 }

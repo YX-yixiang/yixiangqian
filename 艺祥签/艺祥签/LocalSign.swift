@@ -895,13 +895,33 @@ enum WorkspaceCache {
     /// 旧工作区里的包已经被删过，换命名空间让它们全部失效，顺手把旧目录删掉腾空间。
     static var root: URL {
         let c = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        for name in ["yxq-ws", "yxq-ws2"] {
+        for name in ["yxq-ws", "yxq-ws2", "yxq-ws3"] {
             let old = c.appendingPathComponent(name, isDirectory: true)
             if FileManager.default.fileExists(atPath: old.path) {
                 try? FileManager.default.removeItem(at: old)
             }
         }
-        return c.appendingPathComponent("yxq-ws3", isDirectory: true)
+        // 1.9.4：解包目录搬到 Documents/Extracted，用户在「文件 → 解压的应用」里能直接进去翻包内文件。
+        // 放 Caches 会被系统随时清掉，也看不见；签名仍然用同一套 key/readyDir/prepare，链路不变。
+        let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Extracted", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }
+
+    /// 解包目录里给这个 IPA 用的文件夹名：应用名 + 短哈希，用户在文件页看到的是可读名字
+    static func dirName(for ipa: URL) -> String {
+        let k = key(for: ipa)
+        let meta = ipa.deletingPathExtension().appendingPathExtension("json")
+        var name = ""
+        if let d = try? Data(contentsOf: meta),
+           let m = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+            name = (m["name"] as? String) ?? ""
+        }
+        if name.isEmpty { name = ipa.deletingPathExtension().lastPathComponent }
+        let safe = String(name.map { "/\\:*?\"<>|".contains($0) ? Character("_") : $0 })
+        let trimmed = String(safe.prefix(40)).trimmingCharacters(in: .whitespaces)
+        return (trimmed.isEmpty ? "App" : trimmed) + "-" + String(k.prefix(8))
     }
 
     static func key(for ipa: URL) -> String {
@@ -915,7 +935,7 @@ enum WorkspaceCache {
 
     /// 已经解好的工作区（Payload 在才算成功）
     static func readyDir(for ipa: URL) -> URL? {
-        let d = root.appendingPathComponent(key(for: ipa))
+        let d = root.appendingPathComponent(dirName(for: ipa))
         return FileManager.default.fileExists(atPath: d.appendingPathComponent("Payload").path) ? d : nil
     }
 
@@ -923,7 +943,7 @@ enum WorkspaceCache {
     @discardableResult
     static func prepare(_ ipa: URL) -> Bool {
         if readyDir(for: ipa) != nil { return true }
-        let d = root.appendingPathComponent(key(for: ipa))
+        let d = root.appendingPathComponent(dirName(for: ipa))
         try? FileManager.default.removeItem(at: d)
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         guard yxq_unzip(ipa.path, d.path) == 0 else {
@@ -940,7 +960,16 @@ enum WorkspaceCache {
     }
 
     static func clear(_ ipa: URL) {
-        try? FileManager.default.removeItem(at: root.appendingPathComponent(key(for: ipa)))
+        try? FileManager.default.removeItem(at: root.appendingPathComponent(dirName(for: ipa)))
+    }
+
+    /// 签名会改写工作区内容，签完清掉后在后台重新解一份，
+    /// 「文件 → 解压的应用」里始终能看到干净的原包内容。
+    static func refreshInBackground(_ ipa: URL) {
+        guard FileManager.default.fileExists(atPath: ipa.path) else { return }
+        Task.detached(priority: .utility) {
+            _ = prepare(ipa)
+        }
     }
 }
 final class LocalSigner {
@@ -1125,7 +1154,7 @@ final class LocalSigner {
                 guard Self.pack(unpack, out, level: Int32(options.zipLevel)) else { throw LocalSignError.zip }
                 let info = Self.readInfo(app)
                 iconBox.path = Self.exportIcon(app: app, destDir: signedDir, key: stamp)
-                if usingWorkspace != nil { WorkspaceCache.clear(ipa) }
+                if usingWorkspace != nil { WorkspaceCache.clear(ipa); WorkspaceCache.refreshInBackground(ipa) }
                 return LocalSignResult(ipa: out,
                                        bundleId: info.bundleId.isEmpty ? certBundle : info.bundleId,
                                        version: info.version,
@@ -1231,7 +1260,7 @@ final class LocalSigner {
                 throw LocalSignError.zip
             }
             iconBox.path = Self.exportIcon(app: app, destDir: signedDir, key: stamp)
-            if usingWorkspace != nil { WorkspaceCache.clear(ipa) }
+            if usingWorkspace != nil { WorkspaceCache.clear(ipa); WorkspaceCache.refreshInBackground(ipa) }
             return LocalSignResult(ipa: out,
                                    bundleId: info.bundleId.isEmpty ? certBundle : info.bundleId,
                                    version: info.version,

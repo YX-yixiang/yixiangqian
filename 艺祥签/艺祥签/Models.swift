@@ -74,6 +74,16 @@ struct AccountUpdateResult: Decodable {
     let user: UserPayload
 }
 
+/// POST /mail/send-code
+struct MailCodeResult: Decodable {
+    let ttl: Int?
+    let resendAfter: Int?
+    enum CodingKeys: String, CodingKey {
+        case ttl
+        case resendAfter = "resend_after"
+    }
+}
+
 // MARK: - 云端证书「刷新拉取」
 
 struct PulledCertList: Decodable {
@@ -104,6 +114,8 @@ struct YXQFailable<Base: Decodable>: Decodable {
 struct PulledCert: Decodable, Identifiable {
     let id: String
     let source: String
+    /// 后台证书站接口的数字 ID。运行日志只显示这个，不显示渠道名称。
+    let sourceId: Int
     let name: String
     let p12: String
     let mobileprovision: String
@@ -115,6 +127,7 @@ struct PulledCert: Decodable, Identifiable {
 
     enum CodingKeys: String, CodingKey {
         case id, source, name, p12, mobileprovision, password, state
+        case sourceId = "source_id"
         case stateLabel = "state_label"
         case expireAt = "expire_at"
         case daysLeft = "days_left"
@@ -128,6 +141,9 @@ struct PulledCert: Decodable, Identifiable {
         if let s = try? c.decodeIfPresent(String.self, forKey: .id) { rawId = s }
         else if let n = try? c.decodeIfPresent(Int.self, forKey: .id) { rawId = String(n) }
         source = (try? c.decodeIfPresent(String.self, forKey: .source)) ?? ""
+        if let n = try? c.decodeIfPresent(Int.self, forKey: .sourceId) { sourceId = n }
+        else if let s = try? c.decodeIfPresent(String.self, forKey: .sourceId), let n = Int(s) { sourceId = n }
+        else { sourceId = 0 }
         name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? ""
         p12 = (try? c.decodeIfPresent(String.self, forKey: .p12)) ?? ""
         mobileprovision = (try? c.decodeIfPresent(String.self, forKey: .mobileprovision)) ?? ""

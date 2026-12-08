@@ -1136,6 +1136,14 @@ function admin_page_settings(): void
         ['social_reward', '友情赞助链接', 'text'],
         ['blacklist_upstream', '黑名单外部查询接口（留空只查本地）', 'text'],
         ['about_text', '关于说明', 'textarea'],
+        ['mail_enabled', '开启邮箱验证码(1/0)：注册与换绑邮箱必须收码验证', 'number'],
+        ['mail_host', 'SMTP 服务器（QQ 邮箱填 smtp.qq.com）', 'text'],
+        ['mail_port', 'SMTP 端口（SSL 用 465，STARTTLS 用 587）', 'number'],
+        ['mail_secure', '加密方式：ssl / tls / none', 'text'],
+        ['mail_user', 'SMTP 账号（发信邮箱全地址）', 'text'],
+        ['mail_pass', 'SMTP 授权码（QQ 邮箱在设置→账户里开启 SMTP 后生成，不是 QQ 密码）', 'text'],
+        ['mail_from', '发件人地址（留空用 SMTP 账号）', 'text'],
+        ['mail_from_name', '发件人显示名', 'text'],
     ];
     echo '<div class="panel"><div class="panel-head"><h2>基础设置</h2></div><form method="post" class="grid-form">';
     echo '<input type="hidden" name="_csrf" value="' . csrf() . '">';

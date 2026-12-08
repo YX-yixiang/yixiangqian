@@ -71,6 +71,7 @@ require BASE_PATH . '/app/appstore.php';
 require BASE_PATH . '/app/ct189_login.php';
 require BASE_PATH . '/app/cert_health.php';
 require BASE_PATH . '/app/cert_api.php';
+require BASE_PATH . '/app/mail.php';
 require BASE_PATH . '/app/api.php';
 require BASE_PATH . '/app/blacklist.php';
 require BASE_PATH . '/app/admin.php';

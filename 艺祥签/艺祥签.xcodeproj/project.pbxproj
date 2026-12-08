@@ -14,6 +14,7 @@
 		AA000000000000000000001D /* Components.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000001C /* Components.swift */; };
 		AA000000000000000000001F /* FilePicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000001E /* FilePicker.swift */; };
 		AA0000000000000000000021 /* FilesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000020 /* FilesView.swift */; };
+		AA00000000000000000000A1 /* AppBrowser.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA00000000000000000000A0 /* AppBrowser.swift */; };
 		AA0000000000000000000023 /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000022 /* HomeView.swift */; };
 		AA0000000000000000000025 /* Keychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000024 /* Keychain.swift */; };
 		AA0000000000000000000027 /* LocalSign.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000026 /* LocalSign.swift */; };
@@ -44,6 +45,7 @@
 		AA000000000000000000001C /* Components.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Components.swift; sourceTree = "<group>"; };
 		AA000000000000000000001E /* FilePicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilePicker.swift; sourceTree = "<group>"; };
 		AA0000000000000000000020 /* FilesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilesView.swift; sourceTree = "<group>"; };
+		AA00000000000000000000A0 /* AppBrowser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppBrowser.swift; sourceTree = "<group>"; };
 		AA0000000000000000000022 /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeView.swift; sourceTree = "<group>"; };
 		AA0000000000000000000024 /* Keychain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Keychain.swift; sourceTree = "<group>"; };
 		AA0000000000000000000026 /* LocalSign.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalSign.swift; sourceTree = "<group>"; };
@@ -92,6 +94,7 @@
 				AA000000000000000000001C /* Components.swift */,
 				AA000000000000000000001E /* FilePicker.swift */,
 				AA0000000000000000000020 /* FilesView.swift */,
+				AA00000000000000000000A0 /* AppBrowser.swift */,
 				AA0000000000000000000022 /* HomeView.swift */,
 				AA0000000000000000000024 /* Keychain.swift */,
 				AA0000000000000000000026 /* LocalSign.swift */,
@@ -205,6 +208,7 @@
 				AA000000000000000000001D /* Components.swift in Sources */,
 				AA000000000000000000001F /* FilePicker.swift in Sources */,
 				AA0000000000000000000021 /* FilesView.swift in Sources */,
+				AA00000000000000000000A1 /* AppBrowser.swift in Sources */,
 				AA0000000000000000000023 /* HomeView.swift in Sources */,
 				AA0000000000000000000025 /* Keychain.swift in Sources */,
 				AA0000000000000000000027 /* LocalSign.swift in Sources */,

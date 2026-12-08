@@ -944,6 +944,7 @@ function cert_api_collect_certs(string $udid, bool $forceHealth = false, bool $i
             $out[] = [
                 'id'          => (string) ($node['device_id'] ?? ($node['id'] ?? '')),
                 'source'      => cert_api_endpoint_text($ep),
+                'source_id'   => (int) ($ep['id'] ?? 0),
                 'name'        => $name,
                 'p12'         => $p12,
                 'mobileprovision' => $mp,

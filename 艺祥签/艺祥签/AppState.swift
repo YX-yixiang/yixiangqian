@@ -571,11 +571,12 @@ final class AppState: ObservableObject {
 
     // MARK: - 账号
 
-    func registerAccount(username: String, password: String, qqEmail: String) async throws -> UserPayload {
+    func registerAccount(username: String, password: String, qqEmail: String, emailCode: String = "") async throws -> UserPayload {
         let res: RegisterResult = try await api.post("/api/v1/account/register", body: [
             "username": username,
             "password": password,
             "qq_email": qqEmail,
+            "email_code": emailCode,
             "idfv": DeviceInfo.idfv,
             "model": DeviceInfo.hardware,
             "system": DeviceInfo.system,
@@ -585,14 +586,33 @@ final class AppState: ObservableObject {
         return res.user
     }
 
-    /// 修改账号名 / 换绑 QQ 邮箱
-    func updateAccount(username: String, qqEmail: String) async throws -> UserPayload {
+    /// 修改账号名 / 换绑 QQ 邮箱（换邮箱必须带验证码）
+    func updateAccount(username: String, qqEmail: String, emailCode: String = "") async throws -> UserPayload {
         let res: AccountUpdateResult = try await api.post("/api/v1/account/update", body: [
             "username": username,
             "qq_email": qqEmail,
+            "email_code": emailCode,
         ])
         user = res.user
         return res.user
+    }
+
+    /// 发邮箱验证码。scene: register / rebind
+    func sendEmailCode(_ email: String, scene: String) async throws -> String {
+        let _: MailCodeResult = try await api.post("/api/v1/mail/send-code", body: [
+            "email": email,
+            "scene": scene,
+        ])
+        return "验证码已发到 \(email)，10 分钟内有效"
+    }
+
+    /// 服务端是否已开启邮箱验证码
+    func mailEnabled() async -> Bool {
+        struct R: Decodable { let enabled: Bool? }
+        do {
+            let r: R = try await api.get("/api/v1/mail/status")
+            return r.enabled ?? false
+        } catch { return false }
     }
 
     func loginAccount(username: String, password: String) async throws -> UserPayload {        let res: RegisterResult = try await api.post("/api/v1/account/login", body: [
@@ -812,7 +832,7 @@ final class AppState: ObservableObject {
             var failed = 0
             for c in list {
                 let before = LocalCertStore.shared.items.count
-                InstallLog.shared.add("自动拉到：\(c.name) · 来源 \(c.source) · 到期 \(c.expireAt)")
+                InstallLog.shared.add("自动拉到：\(c.name) · 证书站ID \(c.sourceId) · 到期 \(c.expireAt)")
                 do {
                     _ = try LocalCertStore.shared.importPulled(c)
                     if LocalCertStore.shared.items.count > before { added += 1 } else { existed += 1 }
@@ -1379,6 +1399,10 @@ final class PendingAppStore: ObservableObject {
         let finalBid = info.bundleId.isEmpty ? bundleId : info.bundleId
         let finalVer = info.version.isEmpty ? version : info.version
         let finalIcon = icon.isEmpty ? (info.iconPath ?? "") : icon
+        // 图标另存一份到「文件 → 应用图标」，按应用名命名，方便单独查看 / 导出
+        if !finalIcon.isEmpty {
+            _ = AppIconLibrary.save(name: finalName, fromPath: finalIcon)
+        }
         let attrs = try? fm.attributesOfItem(atPath: dest.path)
         let actualSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
         // 磁盘上的真实大小优先：软件源给的 size 可能为 0 或不准

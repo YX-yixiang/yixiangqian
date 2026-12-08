@@ -23,6 +23,12 @@ function api_dispatch(string $path, string $method): void
         case 'POST /account/register':
             api_account_register();
             break;
+        case 'POST /mail/send-code':
+            api_mail_send_code();
+            break;
+        case 'GET /mail/status':
+            ok(['enabled' => mail_ready()]);
+            break;
         case 'POST /account/login':
             api_account_login();
             break;
@@ -317,7 +323,26 @@ function api_account_me(): void
     ] + user_public_payload($user));
 }
 
-/** POST /account/update  修改账号名 / 换绑 QQ 邮箱 */
+/** POST /mail/send-code  发邮箱验证码，scene=register|rebind */
+function api_mail_send_code(): void
+{
+    $email = trim((string) req('email', ''));
+    $scene = (string) req('scene', 'register');
+    if ($scene === 'rebind') {
+        $u = auth_user(false);
+        if (!$u) fail('请先登录', 401);
+        $exists = DB::one('SELECT id FROM `users` WHERE `qq_email`=? AND `id`<>? LIMIT 1', [strtolower($email), (int) $u['id']]);
+        if ($exists) fail('这个 QQ 邮箱已经绑定过账号');
+    } else {
+        $exists = DB::one('SELECT id FROM `users` WHERE `qq_email`=? LIMIT 1', [strtolower($email)]);
+        if ($exists) fail('这个 QQ 邮箱已经绑定过账号，请直接登录');
+    }
+    $r = email_code_send($email, $scene);
+    if (!$r['ok']) fail($r['msg']);
+    ok(['ttl' => 600, 'resend_after' => 60], $r['msg']);
+}
+
+/** POST /account/update  修改账号名 / 换绑 QQ 邮箱（换邮箱需验证码） */
 function api_account_update(): void
 {
     $user = auth_user();
@@ -350,6 +375,11 @@ function api_account_update(): void
         $exists = DB::one('SELECT id FROM `users` WHERE `qq_email`=? AND `id`<>? LIMIT 1', [$qq, (int) $user['id']]);
         if ($exists) {
             fail('这个 QQ 邮箱已经绑定过账号');
+        }
+        // 账号名可以随便改，换邮箱必须先过邮箱验证码
+        if (mail_ready()) {
+            $chk = email_code_consume($qq, (string) req('email_code', ''), 'rebind');
+            if (!$chk['ok']) fail($chk['msg']);
         }
         $patch['qq_email'] = $qq;
     }
@@ -400,6 +430,11 @@ function api_account_register(): void
     $mailExists = DB::one('SELECT id FROM `users` WHERE `qq_email`=? LIMIT 1', [$qq]);
     if ($mailExists) {
         fail('这个 QQ 邮箱已经绑定过账号');
+    }
+    // 防恶意注册：邮箱必须先收到验证码
+    if (mail_ready()) {
+        $chk = email_code_consume($qq, (string) req('email_code', ''), 'register');
+        if (!$chk['ok']) fail($chk['msg']);
     }
 
     DB::update('users', [
